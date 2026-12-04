@@ -34,6 +34,15 @@ python3 aggregate_games.py
 xdg-open output/games.html
 ```
 
+## Played Tracking & Secret GitHub Gist Backup
+
+- Click **Mark Played** on any game card or table row and pick **Liked**, **Mixed**, or **Not Liked** (every played game requires an opinion, so games stay visible while filtering by *Unplayed Only* until you pick a rating).
+- Ratings are saved automatically in browser `localStorage`, and you can download/restore `played_status.json` anytime via **Save Status** / **Import Status**.
+- **Optional off-device cloud backup (keeps your repo public while ratings stay private):**
+  1. Create a GitHub token with the `gist` scope at <https://github.com/settings/tokens>.
+  2. Click **Gist Sync** in `output/games.html`, paste your token (leave Gist ID blank to auto-create a Secret Gist), and click **Save & Sync Now** — every rating change auto-syncs to your Secret Gist.
+  3. Optionally add `GITHUB_GIST_TOKEN` and `GITHUB_GIST_ID` to `.env` so `python3 aggregate_games.py` also syncs with your Secret Gist on each run. (You can always find your Secret Gist ID later at `https://gist.github.com/<your-username>/secret`.)
+
 ## CLI Flags
 
 - `--dry-run` — List discovered libraries without calling APIs
