@@ -1508,18 +1508,15 @@ def game_status_key(g: GameEntry) -> str:
     return f"title:{norm or g.title.strip().lower()}"
 
 
-def load_user_status(status_path: pathlib.Path) -> dict[str, dict[str, Any]]:
-    if not status_path.exists():
-        return {}
-    try:
-        raw = json.loads(status_path.read_text(encoding="utf-8"))
-    except Exception as exc:
-        print(f"[warn] Could not parse status file {status_path}: {exc}", file=sys.stderr)
-        return {}
+GIST_FILENAME = "played_status.json"
 
-    entries = raw.get("games") if isinstance(raw, dict) and isinstance(raw.get("games"), dict) else raw
+
+def _parse_status_payload(raw: Any) -> tuple[dict[str, dict[str, Any]], dict[str, int]]:
+    if not isinstance(raw, dict):
+        return {}, {}
+    entries = raw.get("games") if isinstance(raw.get("games"), dict) else raw
     if not isinstance(entries, dict):
-        return {}
+        entries = {}
 
     cleaned: dict[str, dict[str, Any]] = {}
     for key, val in entries.items():
@@ -1537,7 +1534,137 @@ def load_user_status(status_path: pathlib.Path) -> dict[str, dict[str, Any]]:
             "title": str(val.get("title") or ""),
             "updatedAt": int(val.get("updatedAt") or 0),
         }
-    return cleaned
+
+    removed: dict[str, int] = {}
+    raw_removed = raw.get("removed")
+    if isinstance(raw_removed, dict):
+        for k, ts in raw_removed.items():
+            if isinstance(ts, (int, float)) and ts > 0:
+                removed[str(k)] = int(ts)
+    return cleaned, removed
+
+
+def load_user_status(status_path: pathlib.Path) -> tuple[dict[str, dict[str, Any]], dict[str, int]]:
+    if not status_path.exists():
+        return {}, {}
+    try:
+        raw = json.loads(status_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        print(f"[warn] Could not parse status file {status_path}: {exc}", file=sys.stderr)
+        return {}, {}
+    return _parse_status_payload(raw)
+
+
+def save_user_status_file(
+    status_path: pathlib.Path,
+    status_map: dict[str, dict[str, Any]],
+    removed_map: dict[str, int] | None = None,
+) -> None:
+    payload: dict[str, Any] = {
+        "version": 1,
+        "exportedAt": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "games": status_map,
+    }
+    if removed_map:
+        payload["removed"] = removed_map
+    status_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def merge_status_maps(
+    local_games: dict[str, dict[str, Any]],
+    local_removed: dict[str, int],
+    remote_games: dict[str, dict[str, Any]],
+    remote_removed: dict[str, int],
+) -> tuple[dict[str, dict[str, Any]], dict[str, int]]:
+    all_keys = set(local_games) | set(remote_games) | set(local_removed) | set(remote_removed)
+    merged_games: dict[str, dict[str, Any]] = {}
+    merged_removed: dict[str, int] = {}
+
+    for k in all_keys:
+        lg = local_games.get(k)
+        rg = remote_games.get(k)
+        rem_ts = max(int(local_removed.get(k, 0)), int(remote_removed.get(k, 0)))
+
+        best_game: dict[str, Any] | None = None
+        if lg and rg:
+            best_game = rg if int(rg.get("updatedAt") or 0) >= int(lg.get("updatedAt") or 0) else lg
+        else:
+            best_game = rg or lg
+
+        game_ts = int(best_game.get("updatedAt") or 0) if best_game else 0
+        if best_game and game_ts >= rem_ts:
+            merged_games[k] = dict(best_game)
+        elif rem_ts > 0:
+            merged_removed[k] = rem_ts
+
+    return merged_games, merged_removed
+
+
+def fetch_gist_status(token: str, gist_id: str) -> tuple[dict[str, dict[str, Any]], dict[str, int]]:
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+    }
+    data = http_request_json(f"https://api.github.com/gists/{gist_id}", headers=headers, timeout=20)
+    files = (data or {}).get("files") or {}
+    file_obj = files.get(GIST_FILENAME)
+    if not isinstance(file_obj, dict):
+        return {}, {}
+    content = file_obj.get("content")
+    if file_obj.get("truncated") and file_obj.get("raw_url"):
+        req = urllib.request.Request(file_obj["raw_url"], headers={"User-Agent": USER_AGENT})
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            content = resp.read().decode("utf-8", errors="replace")
+    if not content:
+        return {}, {}
+    return _parse_status_payload(json.loads(content))
+
+
+def push_gist_status(
+    token: str,
+    gist_id: str,
+    status_map: dict[str, dict[str, Any]],
+    removed_map: dict[str, int] | None = None,
+) -> str:
+    payload: dict[str, Any] = {
+        "version": 1,
+        "exportedAt": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "games": status_map,
+    }
+    if removed_map:
+        payload["removed"] = removed_map
+    content = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "Content-Type": "application/json",
+    }
+    if gist_id:
+        body = json.dumps({"files": {GIST_FILENAME: {"content": content}}}).encode("utf-8")
+        resp = http_request_json(
+            f"https://api.github.com/gists/{gist_id}",
+            method="PATCH",
+            headers=headers,
+            data=body,
+            timeout=20,
+        )
+        return str((resp or {}).get("id") or gist_id)
+    body = json.dumps({
+        "description": "Game Library Aggregator — Played Games & Ratings Backup",
+        "public": False,
+        "files": {GIST_FILENAME: {"content": content}},
+    }).encode("utf-8")
+    resp = http_request_json(
+        "https://api.github.com/gists",
+        method="POST",
+        headers=headers,
+        data=body,
+        timeout=20,
+    )
+    new_id = str((resp or {}).get("id") or "")
+    if not new_id:
+        raise RuntimeError("GitHub Gist creation returned no Gist ID.")
+    return new_id
 
 
 def apply_user_status(games: list[GameEntry], status_map: dict[str, dict[str, Any]]) -> int:
@@ -1619,7 +1746,7 @@ def write_csv(games: list[GameEntry], out_path: pathlib.Path) -> None:
 # Export: Interactive Self-Contained HTML Dashboard
 # ---------------------------------------------------------------------------
 
-def write_html(games: list[GameEntry], out_path: pathlib.Path) -> None:
+def write_html(games: list[GameEntry], out_path: pathlib.Path, gist_id: str = "") -> None:
     generated_at = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
 
     records = []
@@ -1666,6 +1793,7 @@ def write_html(games: list[GameEntry], out_path: pathlib.Path) -> None:
 
     # Escape </script> safely inside embedded JSON
     payload_json = json.dumps(records, ensure_ascii=False).replace("</", "<\\/")
+    default_gist_id_json = json.dumps(gist_id or "")
 
     html_doc = f"""<!DOCTYPE html>
 <html lang="en">
@@ -2293,6 +2421,127 @@ def write_html(games: list[GameEntry], out_path: pathlib.Path) -> None:
     opacity: 1;
     transform: translateY(0);
   }}
+  /* GitHub Gist Sync button & modal */
+  .sync-btn {{
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }}
+  .sync-dot {{
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #64748b;
+    display: inline-block;
+  }}
+  .sync-dot.synced {{ background: var(--good); }}
+  .sync-dot.syncing {{ background: var(--mid); }}
+  .sync-dot.error {{ background: var(--bad); }}
+  .modal-backdrop {{
+    position: fixed;
+    inset: 0;
+    background: rgba(5, 8, 13, 0.76);
+    backdrop-filter: blur(4px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+    z-index: 1100;
+  }}
+  .modal-card {{
+    width: 100%;
+    max-width: 470px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 18px 20px;
+    box-shadow: 0 20px 50px rgba(0,0,0,0.6);
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }}
+  .modal-head {{
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+  }}
+  .modal-head h2 {{
+    margin: 0;
+    font-size: 1.08rem;
+  }}
+  .field {{
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }}
+  .field label {{
+    font-size: 0.8rem;
+    color: var(--muted);
+    font-weight: 600;
+  }}
+  .field input[type="text"], .field input[type="password"] {{
+    background: var(--panel-2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 10px;
+    font-size: 0.88rem;
+    outline: none;
+  }}
+  .field input:focus {{
+    border-color: var(--accent);
+  }}
+  .field-hint {{
+    font-size: 0.74rem;
+    color: var(--muted);
+    line-height: 1.35;
+  }}
+  .field-hint a {{
+    color: var(--accent);
+  }}
+  .check-row {{
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 0.84rem;
+    color: var(--text);
+    cursor: pointer;
+  }}
+  .modal-status {{
+    font-size: 0.8rem;
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    color: var(--muted);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }}
+  .modal-status a {{
+    color: var(--accent);
+    text-decoration: none;
+  }}
+  .modal-status a:hover {{
+    text-decoration: underline;
+  }}
+  .modal-actions {{
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    justify-content: flex-end;
+    margin-top: 2px;
+  }}
+  .btn.danger {{
+    border-color: rgba(248, 113, 113, 0.45);
+    color: #fca5a5;
+  }}
+  .btn.danger:hover {{
+    border-color: var(--bad);
+  }}
   .hidden {{ display: none !important; }}
 </style>
 </head>
@@ -2308,6 +2557,7 @@ def write_html(games: list[GameEntry], out_path: pathlib.Path) -> None:
         <button id="viewGridBtn" class="active">Tiles</button>
         <button id="viewTableBtn">Table</button>
       </div>
+      <button class="btn sync-btn" id="gistSyncBtn" title="Sync played &amp; ratings to a Secret GitHub Gist"><span class="sync-dot" id="gistSyncDot"></span><span id="gistSyncLabel">Gist Sync</span></button>
       <button class="btn" id="exportStatusBtn" title="Download your played &amp; ratings backup (played_status.json)">Save Status</button>
       <button class="btn" id="importStatusBtn" title="Import played &amp; ratings from a JSON backup">Import Status</button>
       <input type="file" id="importStatusInput" accept=".json,application/json" class="hidden" />
@@ -2380,11 +2630,46 @@ def write_html(games: list[GameEntry], out_path: pathlib.Path) -> None:
 </div>
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
+<div id="gistModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="gistModalTitle">
+  <div class="modal-card">
+    <div class="modal-head">
+      <h2 id="gistModalTitle">Secret GitHub Gist Backup</h2>
+      <button type="button" class="btn" id="gistCloseBtn" style="padding:4px 9px;">✕</button>
+    </div>
+    <div class="modal-status" id="gistModalStatus">
+      <span id="gistStatusText">Not connected</span>
+      <a id="gistOpenLink" class="hidden" href="#" target="_blank" rel="noopener">Open Gist ↗</a>
+    </div>
+    <div class="field">
+      <label for="gistTokenInput">GitHub Personal Access Token (<code>gist</code> scope)</label>
+      <input type="password" id="gistTokenInput" placeholder="ghp_... or github_pat_..." autocomplete="off" />
+      <div class="field-hint">Stored only in this browser&apos;s localStorage (never embedded in <code>games.html</code> or committed to git). <a href="https://github.com/settings/tokens/new?scopes=gist&amp;description=Game+Library+Aggregator+Gist+Sync" target="_blank" rel="noopener">Create gist-only token ↗</a></div>
+    </div>
+    <div class="field">
+      <label for="gistIdInput">Secret Gist ID</label>
+      <input type="text" id="gistIdInput" placeholder="Leave blank to auto-create a new Secret Gist" autocomplete="off" />
+      <div class="field-hint">Your <code>played_status.json</code> lives privately in this Secret Gist while your repository stays public.</div>
+    </div>
+    <label class="check-row">
+      <input type="checkbox" id="gistAutoSyncCheck" checked />
+      <span>Auto-sync to Secret Gist whenever I rate or unmark a game</span>
+    </label>
+    <div class="modal-actions">
+      <button type="button" class="btn danger hidden" id="gistDisconnectBtn">Disconnect</button>
+      <button type="button" class="btn" id="gistPullBtn">Pull Only</button>
+      <button type="button" class="btn primary" id="gistSaveSyncBtn">Save &amp; Sync Now</button>
+    </div>
+  </div>
+</div>
+
 <script>
 const GAMES = {payload_json};
 const GAME_BY_ID = new Map(GAMES.map(g => [g.id, g]));
+const DEFAULT_GIST_ID = {default_gist_id_json};
 
 const STATUS_STORAGE_KEY = "gla_played_status_v1";
+const GIST_CONFIG_KEY = "gla_gist_config_v1";
+const GIST_FILENAME = "played_status.json";
 const VALID_RATINGS = new Set(["liked", "mixed", "not_liked"]);
 const RATING_META = {{
   liked: {{ label: "Liked", icon: "👍" }},
@@ -2397,13 +2682,21 @@ function normTitle(t) {{
   return String(t || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
 }}
 
+let removedStatus = {{}};
+
 function loadUserStatus() {{
   const map = {{}};
+  const rem = {{}};
   let stored = null;
   try {{
     const raw = localStorage.getItem(STATUS_STORAGE_KEY);
     if (raw) {{
       const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && parsed.removed && typeof parsed.removed === "object") {{
+        for (const [k, ts] of Object.entries(parsed.removed)) {{
+          if (Number(ts) > 0) rem[k] = Number(ts);
+        }}
+      }}
       stored = (parsed && typeof parsed === "object" && parsed.games && typeof parsed.games === "object")
         ? parsed.games
         : parsed;
@@ -2418,23 +2711,26 @@ function loadUserStatus() {{
       if (!v || typeof v !== "object") continue;
       const rating = VALID_RATINGS.has(v.rating) ? v.rating : null;
       const played = Boolean(v.played) || rating !== null;
+      const ts = Number(v.updatedAt) || 0;
+      if (!played) {{
+        if (ts > (rem[k] || 0)) rem[k] = ts || Date.now();
+        continue;
+      }}
       const clean = {{
-        played,
-        rating: played ? rating : null,
+        played: true,
+        rating,
         title: String(v.title || ""),
-        updatedAt: Number(v.updatedAt) || 0,
+        updatedAt: ts,
       }};
       map[k] = clean;
-      if (played) {{
-        const nt = normTitle(clean.title);
-        if (nt && !storedByTitle.has(nt)) storedByTitle.set(nt, clean);
-      }}
+      const nt = normTitle(clean.title);
+      if (nt && !storedByTitle.has(nt)) storedByTitle.set(nt, clean);
     }}
   }}
 
-  // Reconcile embedded seed data (from played_status.json) & title fallback
+  // Reconcile embedded seed data (from played_status.json / Gist) & title fallback
   for (const g of GAMES) {{
-    if (!map[g.id]) {{
+    if (!map[g.id] && !rem[g.id]) {{
       const byTitle = storedByTitle.get(normTitle(g.title));
       if (byTitle) {{
         map[g.id] = {{ ...byTitle, title: g.title }};
@@ -2442,8 +2738,11 @@ function loadUserStatus() {{
     }}
     if (g.played) {{
       const seedTs = Number(g.statusUpdatedAt) || 0;
+      const remTs = rem[g.id] || 0;
       const existing = map[g.id];
+      if (remTs > seedTs) continue;
       if (!existing || (seedTs > 0 && seedTs > (existing.updatedAt || 0))) {{
+        delete rem[g.id];
         map[g.id] = {{
           played: true,
           rating: VALID_RATINGS.has(g.myRating) ? g.myRating : null,
@@ -2453,36 +2752,39 @@ function loadUserStatus() {{
       }}
     }}
   }}
+  removedStatus = rem;
   return map;
 }}
 
 let userStatus = loadUserStatus();
 
-function saveUserStatus() {{
-  const toStore = {{}};
+function buildStatusPayload() {{
+  const gamesOut = {{}};
   for (const [k, v] of Object.entries(userStatus)) {{
-    if (!v) continue;
+    if (!v || !v.played) continue;
     const g = GAME_BY_ID.get(k);
-    if (v.played) {{
-      toStore[k] = {{
-        played: true,
-        rating: VALID_RATINGS.has(v.rating) ? v.rating : null,
-        title: v.title || (g ? g.title : ""),
-        updatedAt: v.updatedAt || Date.now(),
-      }};
-    }} else if (g && g.played) {{
-      // Keep explicit unmark override when game is seeded as played from played_status.json
-      toStore[k] = {{
-        played: false,
-        rating: null,
-        title: g.title,
-        updatedAt: v.updatedAt || Date.now(),
-      }};
-    }}
+    gamesOut[k] = {{
+      played: true,
+      rating: VALID_RATINGS.has(v.rating) ? v.rating : null,
+      title: v.title || (g ? g.title : ""),
+      updatedAt: Number(v.updatedAt) || Date.now(),
+    }};
   }}
-  userStatus = toStore;
+  const remOut = {{}};
+  for (const [k, ts] of Object.entries(removedStatus)) {{
+    if (!gamesOut[k] && Number(ts) > 0) remOut[k] = Number(ts);
+  }}
+  const payload = {{ version: 1, exportedAt: new Date().toISOString(), games: gamesOut }};
+  if (Object.keys(remOut).length) payload.removed = remOut;
+  return payload;
+}}
+
+function saveUserStatus() {{
+  const payload = buildStatusPayload();
+  userStatus = payload.games;
+  removedStatus = payload.removed || {{}};
   try {{
-    localStorage.setItem(STATUS_STORAGE_KEY, JSON.stringify({{ version: 1, games: toStore }}));
+    localStorage.setItem(STATUS_STORAGE_KEY, JSON.stringify({{ version: 1, games: userStatus, removed: removedStatus }}));
   }} catch (_err) {{
     // Ignore storage quota or private-mode errors
   }}
@@ -2769,25 +3071,22 @@ function applyGameStatusChange(gameId, updater) {{
   if (pendingPlayId === gameId) pendingPlayId = null;
   const cur = getStatus(g);
   const next = updater(cur);
+  const nowTs = Date.now();
   if (next.played) {{
     if (!VALID_RATINGS.has(next.rating)) return;
+    delete removedStatus[g.id];
     userStatus[g.id] = {{
       played: true,
       rating: next.rating,
       title: g.title,
-      updatedAt: Date.now(),
-    }};
-  }} else if (g.played) {{
-    userStatus[g.id] = {{
-      played: false,
-      rating: null,
-      title: g.title,
-      updatedAt: Date.now(),
+      updatedAt: nowTs,
     }};
   }} else {{
     delete userStatus[g.id];
+    removedStatus[g.id] = nowTs;
   }}
   saveUserStatus();
+  scheduleGistAutoSync();
 
   if (state.sortBy === "status") {{
     render();
@@ -3000,19 +3299,311 @@ function exportFilteredCsv() {{
 }}
 
 function exportStatusJson() {{
-  saveUserStatus();
-  const exportedGames = {{}};
-  for (const [k, v] of Object.entries(userStatus)) {{
-    if (v && v.played) exportedGames[k] = v;
-  }}
-  const count = Object.keys(exportedGames).length;
-  const payload = JSON.stringify({{ version: 1, exportedAt: new Date().toISOString(), games: exportedGames }}, null, 2);
+  const payloadObj = buildStatusPayload();
+  const count = Object.keys(payloadObj.games).length;
+  const payload = JSON.stringify(payloadObj, null, 2);
   const blob = new Blob([payload], {{ type: "application/json;charset=utf-8;" }});
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
   a.download = "played_status.json";
   a.click();
   showToast(`Saved status for ${{count}} played game${{count === 1 ? "" : "s"}}`);
+}}
+
+// ---------------------------------------------------------------------------
+// Secret GitHub Gist Cloud Sync
+// ---------------------------------------------------------------------------
+function loadGistConfig() {{
+  let cfg = {{ token: "", gistId: DEFAULT_GIST_ID || "", autoSync: true, lastSyncedAt: 0 }};
+  try {{
+    const raw = localStorage.getItem(GIST_CONFIG_KEY);
+    if (raw) {{
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object") {{
+        cfg.token = String(parsed.token || "");
+        cfg.gistId = String(parsed.gistId || DEFAULT_GIST_ID || "");
+        cfg.autoSync = parsed.autoSync !== false;
+        cfg.lastSyncedAt = Number(parsed.lastSyncedAt) || 0;
+      }}
+    }}
+  }} catch (_err) {{}}
+  return cfg;
+}}
+
+let gistConfig = loadGistConfig();
+let gistSyncTimer = null;
+let gistSyncBusy = false;
+
+function saveGistConfig() {{
+  try {{
+    localStorage.setItem(GIST_CONFIG_KEY, JSON.stringify(gistConfig));
+  }} catch (_err) {{}}
+}}
+
+function setGistUiState(mode, detailText) {{
+  const dot = document.getElementById("gistSyncDot");
+  const lbl = document.getElementById("gistSyncLabel");
+  const stText = document.getElementById("gistStatusText");
+  const openLink = document.getElementById("gistOpenLink");
+  const discBtn = document.getElementById("gistDisconnectBtn");
+  if (!dot || !lbl) return;
+
+  dot.classList.remove("synced", "syncing", "error");
+  if (mode === "synced") {{
+    dot.classList.add("synced");
+    lbl.textContent = "Gist Synced";
+  }} else if (mode === "syncing") {{
+    dot.classList.add("syncing");
+    lbl.textContent = "Syncing…";
+  }} else if (mode === "error") {{
+    dot.classList.add("error");
+    lbl.textContent = "Sync Error";
+  }} else {{
+    lbl.textContent = "Gist Sync";
+  }}
+
+  if (stText) {{
+    if (detailText) {{
+      stText.textContent = detailText;
+    }} else if (gistConfig.token && gistConfig.gistId) {{
+      const when = gistConfig.lastSyncedAt ? new Date(gistConfig.lastSyncedAt).toLocaleString() : "not yet";
+      stText.textContent = `Connected · Last synced: ${{when}}`;
+    }} else if (gistConfig.gistId) {{
+      stText.textContent = "Enter your GitHub token to enable auto-backup";
+    }} else {{
+      stText.textContent = "Not connected";
+    }}
+  }}
+  if (openLink) {{
+    if (gistConfig.gistId) {{
+      openLink.href = `https://gist.github.com/${{encodeURIComponent(gistConfig.gistId)}}`;
+      openLink.classList.remove("hidden");
+    }} else {{
+      openLink.classList.add("hidden");
+    }}
+  }}
+  if (discBtn) {{
+    discBtn.classList.toggle("hidden", !gistConfig.token);
+  }}
+}}
+
+function parseRemoteStatusText(text) {{
+  const parsed = JSON.parse(String(text || "{{}}"));
+  const entries = (parsed && typeof parsed === "object" && parsed.games && typeof parsed.games === "object")
+    ? parsed.games
+    : parsed;
+  const gamesMap = {{}};
+  const remMap = {{}};
+  if (entries && typeof entries === "object") {{
+    for (const [k, v] of Object.entries(entries)) {{
+      if (!v || typeof v !== "object") continue;
+      const rating = VALID_RATINGS.has(v.rating) ? v.rating : null;
+      const played = Boolean(v.played) || rating !== null;
+      if (!played) continue;
+      gamesMap[k] = {{
+        played: true,
+        rating,
+        title: String(v.title || ""),
+        updatedAt: Number(v.updatedAt) || 0,
+      }};
+    }}
+  }}
+  if (parsed && typeof parsed === "object" && parsed.removed && typeof parsed.removed === "object") {{
+    for (const [k, ts] of Object.entries(parsed.removed)) {{
+      if (Number(ts) > 0) remMap[k] = Number(ts);
+    }}
+  }}
+  return {{ games: gamesMap, removed: remMap }};
+}}
+
+function mergeRemoteIntoLocal(remoteGames, remoteRemoved) {{
+  const byNormTitle = new Map(GAMES.map(g => [normTitle(g.title), g]));
+  // Normalize remote keys to current library IDs when matched by title
+  const normRemoteGames = {{}};
+  for (const [k, v] of Object.entries(remoteGames)) {{
+    let targetKey = GAME_BY_ID.has(k) ? k : null;
+    if (!targetKey && v.title) {{
+      const m = byNormTitle.get(normTitle(v.title));
+      if (m) targetKey = m.id;
+    }}
+    normRemoteGames[targetKey || k] = v;
+  }}
+
+  const allKeys = new Set([
+    ...Object.keys(userStatus),
+    ...Object.keys(removedStatus),
+    ...Object.keys(normRemoteGames),
+    ...Object.keys(remoteRemoved),
+  ]);
+
+  let changedLocal = false;
+  let needsPush = false;
+  const nextGames = {{}};
+  const nextRemoved = {{}};
+
+  for (const k of allKeys) {{
+    const lg = userStatus[k] && userStatus[k].played ? userStatus[k] : null;
+    const rg = normRemoteGames[k] || null;
+    const lRem = Number(removedStatus[k] || 0);
+    const rRem = Number(remoteRemoved[k] || 0);
+    const maxRem = Math.max(lRem, rRem);
+
+    let best = null;
+    if (lg && rg) {{
+      best = (rg.updatedAt || 0) >= (lg.updatedAt || 0) ? rg : lg;
+    }} else {{
+      best = rg || lg;
+    }}
+    const bestTs = best ? (Number(best.updatedAt) || 0) : 0;
+
+    if (best && bestTs >= maxRem) {{
+      nextGames[k] = {{
+        played: true,
+        rating: VALID_RATINGS.has(best.rating) ? best.rating : null,
+        title: (GAME_BY_ID.get(k)?.title) || best.title || "",
+        updatedAt: bestTs || Date.now(),
+      }};
+      if (!lg || lg.rating !== nextGames[k].rating || (lg.updatedAt || 0) !== nextGames[k].updatedAt) {{
+        changedLocal = true;
+      }}
+      if (!rg || rg.rating !== nextGames[k].rating || (rg.updatedAt || 0) !== nextGames[k].updatedAt) {{
+        needsPush = true;
+      }}
+    }} else if (maxRem > 0) {{
+      nextRemoved[k] = maxRem;
+      if (lg || lRem !== maxRem) changedLocal = true;
+      if (rg || rRem !== maxRem) needsPush = true;
+    }}
+  }}
+
+  userStatus = nextGames;
+  removedStatus = nextRemoved;
+  saveUserStatus();
+  return {{ changedLocal, needsPush }};
+}}
+
+async function gistFetchJson(url, options = {{}}) {{
+  const headers = {{
+    "Authorization": `Bearer ${{gistConfig.token}}`,
+    "Accept": "application/vnd.github+json",
+    ...(options.headers || {{}}),
+  }};
+  const resp = await fetch(url, {{ ...options, headers }});
+  if (!resp.ok) {{
+    const body = await resp.text().catch(() => "");
+    throw new Error(`GitHub HTTP ${{resp.status}}${{body ? ": " + body.slice(0, 120) : ""}}`);
+  }}
+  return resp.json();
+}}
+
+async function pushToGist({{ silent = false }} = {{}}) {{
+  if (!gistConfig.token) return false;
+  gistSyncBusy = true;
+  setGistUiState("syncing", "Saving to Secret Gist…");
+  try {{
+    const payload = buildStatusPayload();
+    const content = JSON.stringify(payload, null, 2) + "\\n";
+    let res;
+    if (gistConfig.gistId) {{
+      res = await gistFetchJson(`https://api.github.com/gists/${{encodeURIComponent(gistConfig.gistId)}}`, {{
+        method: "PATCH",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{ files: {{ [GIST_FILENAME]: {{ content }} }} }}),
+      }});
+    }} else {{
+      res = await gistFetchJson("https://api.github.com/gists", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{
+          description: "Game Library Aggregator — Played Games & Ratings Backup",
+          public: false,
+          files: {{ [GIST_FILENAME]: {{ content }} }},
+        }}),
+      }});
+      if (res && res.id) {{
+        gistConfig.gistId = res.id;
+        const idInp = document.getElementById("gistIdInput");
+        if (idInp) idInp.value = res.id;
+      }}
+    }}
+    gistConfig.lastSyncedAt = Date.now();
+    saveGistConfig();
+    const n = Object.keys(payload.games).length;
+    setGistUiState("synced", `Synced ${{n}} played games · ${{new Date(gistConfig.lastSyncedAt).toLocaleTimeString()}}`);
+    if (!silent) showToast(`☁ Backed up ${{n}} played games to Secret Gist`);
+    return true;
+  }} catch (err) {{
+    setGistUiState("error", `Sync failed: ${{err.message}}`);
+    if (!silent) showToast(`Gist sync error: ${{err.message}}`);
+    return false;
+  }} finally {{
+    gistSyncBusy = false;
+  }}
+}}
+
+async function syncWithGist({{ pullOnly = false, silent = false }} = {{}}) {{
+  if (!gistConfig.token) return;
+  if (gistSyncBusy) return;
+  gistSyncBusy = true;
+  setGistUiState("syncing", "Checking Secret Gist…");
+  try {{
+    let needsPush = !gistConfig.gistId;
+    let changedLocal = false;
+    if (gistConfig.gistId) {{
+      const gist = await gistFetchJson(`https://api.github.com/gists/${{encodeURIComponent(gistConfig.gistId)}}`);
+      const fileObj = gist && gist.files && gist.files[GIST_FILENAME];
+      if (fileObj) {{
+        let content = fileObj.content;
+        if (fileObj.truncated && fileObj.raw_url) {{
+          const rawResp = await fetch(fileObj.raw_url);
+          content = await rawResp.text();
+        }}
+        const remote = parseRemoteStatusText(content);
+        const res = mergeRemoteIntoLocal(remote.games, remote.removed);
+        changedLocal = res.changedLocal;
+        needsPush = res.needsPush;
+      }} else {{
+        needsPush = true;
+      }}
+    }}
+    if (changedLocal) render();
+    gistSyncBusy = false;
+
+    if (!pullOnly && needsPush) {{
+      await pushToGist({{ silent }});
+    }} else {{
+      gistConfig.lastSyncedAt = Date.now();
+      saveGistConfig();
+      const n = Object.keys(userStatus).length;
+      setGistUiState("synced", `Up to date (${{n}} played games) · ${{new Date(gistConfig.lastSyncedAt).toLocaleTimeString()}}`);
+      if (!silent) showToast(changedLocal ? `☁ Synced ${{n}} played games from Secret Gist` : "☁ Already up to date with Secret Gist");
+    }}
+  }} catch (err) {{
+    gistSyncBusy = false;
+    setGistUiState("error", `Sync failed: ${{err.message}}`);
+    if (!silent) showToast(`Gist sync error: ${{err.message}}`);
+  }}
+}}
+
+function scheduleGistAutoSync() {{
+  if (!gistConfig.token || !gistConfig.autoSync) return;
+  setGistUiState("syncing", "Pending auto-backup…");
+  clearTimeout(gistSyncTimer);
+  gistSyncTimer = setTimeout(() => {{
+    pushToGist({{ silent: true }});
+  }}, 1200);
+}}
+
+function openGistModal() {{
+  document.getElementById("gistTokenInput").value = gistConfig.token || "";
+  document.getElementById("gistIdInput").value = gistConfig.gistId || DEFAULT_GIST_ID || "";
+  document.getElementById("gistAutoSyncCheck").checked = gistConfig.autoSync !== false;
+  setGistUiState(gistConfig.token && gistConfig.gistId ? "synced" : "idle");
+  document.getElementById("gistModal").classList.remove("hidden");
+}}
+
+function closeGistModal() {{
+  document.getElementById("gistModal").classList.add("hidden");
 }}
 
 function importStatusJson(file) {{
@@ -3040,6 +3631,7 @@ function importStatusJson(file) {{
           if (match) targetId = match.id;
         }}
         const finalKey = targetId || key;
+        delete removedStatus[finalKey];
         userStatus[finalKey] = {{
           played: true,
           rating,
@@ -3049,6 +3641,7 @@ function importStatusJson(file) {{
         imported++;
       }}
       saveUserStatus();
+      scheduleGistAutoSync();
       render();
       showToast(`Imported status for ${{imported}} game${{imported === 1 ? "" : "s"}}`);
     }} catch (_err) {{
@@ -3060,6 +3653,10 @@ function importStatusJson(file) {{
 
 populateFilters();
 render();
+setGistUiState(gistConfig.token && gistConfig.gistId ? "synced" : "idle");
+if (gistConfig.token && gistConfig.gistId) {{
+  syncWithGist({{ silent: true }});
+}}
 
 document.getElementById("viewGridBtn").addEventListener("click", () => {{ state.view = "grid"; render(); }});
 document.getElementById("viewTableBtn").addEventListener("click", () => {{ state.view = "table"; render(); }});
@@ -3079,6 +3676,46 @@ document.getElementById("themeSelect").addEventListener("change", e => {{ state.
 document.getElementById("compatSelect").addEventListener("change", e => {{ state.compat = e.target.value; render(); }});
 document.getElementById("criticFilter").addEventListener("change", e => {{ state.criticFilter = e.target.value; render(); }});
 document.getElementById("exportCsvBtn").addEventListener("click", exportFilteredCsv);
+document.getElementById("gistSyncBtn").addEventListener("click", openGistModal);
+document.getElementById("gistCloseBtn").addEventListener("click", closeGistModal);
+document.getElementById("gistModal").addEventListener("click", e => {{
+  if (e.target === e.currentTarget) closeGistModal();
+}});
+document.getElementById("gistSaveSyncBtn").addEventListener("click", () => {{
+  const tok = document.getElementById("gistTokenInput").value.trim();
+  const gid = document.getElementById("gistIdInput").value.trim();
+  const auto = document.getElementById("gistAutoSyncCheck").checked;
+  if (!tok) {{
+    showToast("Please paste a GitHub token with 'gist' scope");
+    return;
+  }}
+  gistConfig.token = tok;
+  gistConfig.gistId = gid;
+  gistConfig.autoSync = auto;
+  saveGistConfig();
+  syncWithGist({{ pullOnly: false, silent: false }});
+}});
+document.getElementById("gistPullBtn").addEventListener("click", () => {{
+  const tok = document.getElementById("gistTokenInput").value.trim();
+  const gid = document.getElementById("gistIdInput").value.trim();
+  if (!tok || !gid) {{
+    showToast("Enter both your GitHub token and Secret Gist ID to pull");
+    return;
+  }}
+  gistConfig.token = tok;
+  gistConfig.gistId = gid;
+  gistConfig.autoSync = document.getElementById("gistAutoSyncCheck").checked;
+  saveGistConfig();
+  syncWithGist({{ pullOnly: true, silent: false }});
+}});
+document.getElementById("gistDisconnectBtn").addEventListener("click", () => {{
+  gistConfig.token = "";
+  gistConfig.lastSyncedAt = 0;
+  saveGistConfig();
+  document.getElementById("gistTokenInput").value = "";
+  setGistUiState("idle", "Disconnected (local ratings kept)");
+  showToast("Disconnected GitHub Gist sync");
+}});
 document.getElementById("exportStatusBtn").addEventListener("click", exportStatusJson);
 document.getElementById("importStatusBtn").addEventListener("click", () => {{
   const inp = document.getElementById("importStatusInput");
@@ -3157,7 +3794,14 @@ function handleInteractiveClick(e) {{
 document.getElementById("tableBody").addEventListener("click", handleInteractiveClick);
 document.getElementById("gridView").addEventListener("click", handleInteractiveClick);
 document.addEventListener("keydown", e => {{
-  if (e.key === "Escape" && pendingPlayId) setPendingPlay(null);
+  if (e.key === "Escape") {{
+    const modal = document.getElementById("gistModal");
+    if (modal && !modal.classList.contains("hidden")) {{
+      closeGistModal();
+      return;
+    }}
+    if (pendingPlayId) setPendingPlay(null);
+  }}
 }});
 </script>
 </body>
@@ -3178,6 +3822,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--output-dir", type=pathlib.Path, default=SCRIPT_DIR / "output", help="Directory for games.html and games.csv")
     p.add_argument("--cache", type=pathlib.Path, default=SCRIPT_DIR / "cache.db", help="Path to SQLite metadata cache")
     p.add_argument("--status-file", type=pathlib.Path, default=SCRIPT_DIR / "played_status.json", help="Optional JSON file with played/rating status")
+    p.add_argument("--gist-id", type=str, default="", help="Secret GitHub Gist ID for played/rating backup (overrides GITHUB_GIST_ID)")
+    p.add_argument("--no-gist", action="store_true", help="Skip syncing played/rating status with GitHub Gist")
+    p.add_argument("--push-gist", action="store_true", help="Push merged played/rating status to Secret GitHub Gist")
     p.add_argument("--steam-local", action="store_true", help="Read installed Steam games locally instead of Steam Web API")
     p.add_argument("--skip-steam", action="store_true", help="Skip Steam library")
     p.add_argument("--skip-heroic", action="store_true", help="Skip Heroic library")
@@ -3278,16 +3925,40 @@ def main() -> int:
     finally:
         cache.close()
 
-    status_map = load_user_status(args.status_file)
+    status_map, removed_map = load_user_status(args.status_file)
+    gist_token = get_cfg("GITHUB_GIST_TOKEN", dotenv)
+    gist_id = args.gist_id or get_cfg("GITHUB_GIST_ID", dotenv)
+
+    if not args.no_gist and gist_token and (gist_id or args.push_gist):
+        remote_games: dict[str, dict[str, Any]] = {}
+        remote_removed: dict[str, int] = {}
+        if gist_id:
+            try:
+                remote_games, remote_removed = fetch_gist_status(gist_token, gist_id)
+                print(f"\nFetched {len(remote_games)} played games from Secret GitHub Gist ({gist_id[:8]}...).")
+            except Exception as exc:
+                print(f"\n[warn] Could not fetch Secret GitHub Gist: {exc}", file=sys.stderr)
+        merged_games, merged_removed = merge_status_maps(status_map, removed_map, remote_games, remote_removed)
+        if merged_games != status_map or merged_removed != removed_map:
+            save_user_status_file(args.status_file, merged_games, merged_removed)
+            print(f"  Updated local backup {args.status_file} ({len(merged_games)} played games).")
+        if args.push_gist or (gist_id and (merged_games != remote_games or merged_removed != remote_removed)):
+            try:
+                gist_id = push_gist_status(gist_token, gist_id, merged_games, merged_removed)
+                print(f"  Synced {len(merged_games)} played games to Secret GitHub Gist ({gist_id[:8]}...).")
+            except Exception as exc:
+                print(f"  [warn] Could not push to Secret GitHub Gist: {exc}", file=sys.stderr)
+        status_map, removed_map = merged_games, merged_removed
+
     if status_map:
         matched = apply_user_status(games, status_map)
-        print(f"\nApplied played/rating status for {matched} games from {args.status_file}")
+        print(f"Applied played/rating status for {matched} games.")
 
     print("\n3. Writing outputs...")
     args.output_dir.mkdir(parents=True, exist_ok=True)
     html_path = args.output_dir / "games.html"
     csv_path = args.output_dir / "games.csv"
-    write_html(games, html_path)
+    write_html(games, html_path, gist_id=gist_id)
     write_csv(games, csv_path)
 
     print(f"\nDone! Generated:")

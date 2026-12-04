@@ -9,7 +9,7 @@ Zero external dependencies (Python 3 stdlib only).
 - **Auto-discovers libraries:** Reads your full owned Steam backlog from local `packageinfo.vdf` / `appinfo.vdf` *(no Steam API key needed)* + Heroic's Epic, GOG, Amazon & Sideloaded caches, filtering out DLCs/content packs/test servers and merging cross-store duplicates.
 - **Reviews & metadata:** IGDB (Critic Score with parent/remaster inheritance, Genres, Themes, non-Steam User Score fallback) + Steam Metacritic fallback + Steam User Reviews (`%` & review count).
 - **Linux / Deck compatibility:** Steam Deck Verified status & ProtonDB tier badges.
-- **Interactive dashboard:** Steam-style cover **Tiles** & **Table** views, unrated (`—`) games pinned to the bottom when sorting, Genre/Theme/Store/Compatibility/"No Critic Score"/Played Status filters, personal **Played** tracking with **Liked / Mixed / Not Liked** ratings (auto-saved in browser + JSON backup/import), and CSV export.
+- **Interactive dashboard:** Steam-style cover **Tiles** & **Table** views, unrated (`—`) games pinned to the bottom when sorting, Genre/Theme/Store/Compatibility/"No Critic Score"/Played Status filters, personal **Played** tracking with **Liked / Mixed / Not Liked** ratings (auto-saved in browser + optional **Secret GitHub Gist** cloud backup + JSON export/import), and CSV export.
 - **SQLite cache (`cache.db`):** Caches results for 30 days so future runs only fetch new games.
 
 ## Quick Start
@@ -41,7 +41,8 @@ xdg-open output/games.html
 - `--refresh` — Re-fetch all cached scores and compatibility ratings
 - `--steam-local` — Read installed Steam games only (`appmanifest_*.acf`)
 - `--skip-steam` / `--skip-heroic` / `--no-compat` — Skip specific sources
-- `--status-file PATH` — Load played/rating status from a JSON backup (defaults to `played_status.json` if present)
+- `--status-file PATH` — Load/save played/rating status from a JSON backup (defaults to `played_status.json` if present)
+- `--gist-id ID` / `--push-gist` / `--no-gist` — Sync played/rating status with a Secret GitHub Gist (`GITHUB_GIST_TOKEN` & `GITHUB_GIST_ID` in `.env`)
 
 ## License
 
