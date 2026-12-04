@@ -11,6 +11,7 @@ cache.db-shm
 *.sqlite
 *.sqlite3
 output/
+played_status.json
 
 # Python artifacts
 __pycache__/

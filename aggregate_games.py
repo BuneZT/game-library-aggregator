@@ -55,6 +55,15 @@ STEAM_SKIP_NAME_PATTERNS = (
     re.compile(r"^proton(\s+\d|\s+experimental|\s+hotfix|\s+easyanticheat|\s+battleye)", re.I),
     re.compile(r"^steam linux runtime", re.I),
     re.compile(r"^steamworks common redistributables$", re.I),
+    re.compile(r"\b(public\s+test(ing)?|test\s*(server|branch)|experimental\s*server|dedicated\s*server|ptr)\)?$", re.I),
+    re.compile(r":\s*test$", re.I),
+    re.compile(r"\b(tech|balance|testing|open|closed|endless)\s*beta\b", re.I),
+    re.compile(r"\s[-–—]\s*unstable$", re.I),
+    re.compile(r"\bsixense\s+perceptual\s+pack$", re.I),
+    re.compile(r"\bdemo$", re.I),
+    re.compile(r"\b(original\s+)?soundtrack$", re.I),
+    re.compile(r"\b(digital\s+)?art\s*book$", re.I),
+    re.compile(r"\b(dlc|season\s+pass|expansion\s+pack)$", re.I),
 )
 
 HEROIC_SKIP_APP_NAMES = {
@@ -67,16 +76,51 @@ HEROIC_SKIP_TITLE_PATTERNS = (
     re.compile(r"\b(digital\s+)?art\s*book\b$", re.I),
     re.compile(r"\bdedicated server\b$", re.I),
     re.compile(r"\bmod\s*(kit|tools?)\b$", re.I),
+    re.compile(r"\bredkit$", re.I),
+    re.compile(r"\bcontent$", re.I),
+    re.compile(r"\b(hd\s+)?wallpapers?$", re.I),
+    re.compile(r"\b(dlc|season\s+pass|expansion\s+pack)$", re.I),
+    re.compile(r"\b(public\s+test(ing)?|test\s*(server|branch)|experimental\s*server|ptr)\)?$", re.I),
+    re.compile(r"\b(tech|balance|testing|open|closed|endless)\s*beta\b", re.I),
+    re.compile(r"\bdemo$", re.I),
 )
 
 EDITION_SUFFIX_RE = re.compile(
     r"\s*[-:–—]?\s*\b("
     r"game of the year|goty|definitive|complete|ultimate|deluxe|enhanced|"
     r"director'?s cut|gold|standard|special|collector'?s|anniversary|"
-    r"legendary|royal|premium|digital|classic"
-    r")\s*(edition|version|collection|bundle)?\s*$",
+    r"legendary|royal|premium|digital|classic|remastered|remaster|redux|"
+    r"hd|legacy|master crafted|re-?elected|warmastered|deathinitive|"
+    r"20 year celebration|farewell|extended|expanded|final cut"
+    r")\s*(edition|version|collection|bundle|pack|cut)?\s*$",
     re.I,
 )
+
+PAREN_YEAR_RE = re.compile(r"\s*\([^)]*\b(19[7-9]\d|20[0-3]\d)\b[^)]*\)\s*$")
+ROMAN_TOKEN_MAP = {
+    "ii": "2",
+    "iii": "3",
+    "iv": "4",
+    "v": "5",
+    "vi": "6",
+    "vii": "7",
+    "viii": "8",
+    "ix": "9",
+    "x": "10",
+}
+IGDB_SCHEMA_VERSION = 2
+IGDB_MAIN_GAME_TYPES = (0, 4, 8, 9, 10, 11)
+IGDB_EXTENDED_GAME_TYPES = (0, 2, 3, 4, 8, 9, 10, 11)
+IGDB_INHERIT_PARENT_TYPES = {3, 8, 9, 10, 11}
+STEAM_SKIP_EXT_NAME_RE = re.compile(r"\b(playtest|demo|beta|test\s*server|dedicated\s*server|soundtrack|ost)\b", re.I)
+
+
+VALID_RATINGS = ("liked", "mixed", "not_liked")
+RATING_LABELS = {
+    "liked": "Liked",
+    "mixed": "Mixed",
+    "not_liked": "Not Liked",
+}
 
 
 @dataclass
@@ -89,12 +133,14 @@ class GameEntry:
     cover_wide: str | None = None
     cover_tall: str | None = None
 
-    # IGDB metadata
+    # IGDB / Critic metadata
     igdb_id: int | None = None
     igdb_name: str | None = None
     igdb_url: str | None = None
     critic_score: int | None = None
     critic_count: int = 0
+    critic_source: str | None = None    # "IGDB" | "Metacritic"
+    metacritic_url: str | None = None
     igdb_user_score: int | None = None
     igdb_user_count: int = 0
     genres: list[str] = field(default_factory=list)
@@ -108,6 +154,11 @@ class GameEntry:
     # Compatibility
     deck_status: str | None = None      # Verified | Playable | Unsupported | Unknown
     protondb_tier: str | None = None    # Native | Platinum | Gold | Silver | Bronze | Borked
+
+    # Personal played/rating status (from optional played_status.json)
+    played: bool = False
+    user_rating: str | None = None      # "liked" | "mixed" | "not_liked" | None
+    status_updated_at: int = 0
 
     @property
     def user_score(self) -> int | None:
@@ -162,7 +213,14 @@ def get_cfg(key: str, dotenv: dict[str, str], default: str = "") -> str:
     return os.environ.get(key) or dotenv.get(key) or default
 
 
-def normalize_title(title: str, strip_edition: bool = False) -> str:
+def extract_title_year(title: str) -> int | None:
+    m = PAREN_YEAR_RE.search(title.strip())
+    if m:
+        return int(m.group(1))
+    return None
+
+
+def normalize_title(title: str, strip_edition: bool = False, normalize_roman: bool = False) -> str:
     s = title.strip()
     s = s.replace("®", "").replace("™", "").replace("©", "")
     # Leading symbol quirk like ">observer_"
@@ -171,10 +229,13 @@ def normalize_title(title: str, strip_edition: bool = False) -> str:
         prev = None
         while prev != s:
             prev = s
+            s = PAREN_YEAR_RE.sub("", s).strip()
             s = EDITION_SUFFIX_RE.sub("", s).strip()
     s = re.sub(r"['’`]", "", s)
     s = re.sub(r"[^a-zA-Z0-9]+", " ", s)
     s = re.sub(r"\s+", " ", s).strip().lower()
+    if normalize_roman and s:
+        s = " ".join(ROMAN_TOKEN_MAP.get(tok, tok) for tok in s.split())
     return s
 
 
@@ -183,6 +244,17 @@ def clean_search_title(title: str) -> str:
     s = s.replace("®", "").replace("™", "").replace("©", "")
     s = s.lstrip(">_ ").rstrip("_ ")
     s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+
+def strip_edition_and_year(title: str) -> str:
+    s = clean_search_title(title)
+    prev = None
+    while prev != s:
+        prev = s
+        s = PAREN_YEAR_RE.sub("", s).strip()
+        s = EDITION_SUFFIX_RE.sub("", s).strip()
+        s = s.rstrip("-:–— ").strip()
     return s
 
 
@@ -354,6 +426,9 @@ def load_heroic_games(heroic_dir: pathlib.Path) -> list[GameEntry]:
             title = (item.get("title") or "").strip()
             app_name = str(item.get("app_name") or "").strip()
             if not title:
+                continue
+            install_meta = item.get("install") if isinstance(item.get("install"), dict) else {}
+            if item.get("is_dlc") or install_meta.get("is_dlc"):
                 continue
             if _should_skip_heroic(app_name, title):
                 continue
@@ -687,10 +762,17 @@ def deduplicate_after_enrichment(games: list[GameEntry]) -> list[GameEntry]:
                 existing.igdb_url = g.igdb_url
                 existing.critic_score = g.critic_score
                 existing.critic_count = g.critic_count
+                existing.critic_source = g.critic_source
+                existing.metacritic_url = g.metacritic_url
                 existing.igdb_user_score = g.igdb_user_score
                 existing.igdb_user_count = g.igdb_user_count
                 existing.genres = g.genres
                 existing.themes = g.themes
+            elif existing.critic_score is None and g.critic_score is not None:
+                existing.critic_score = g.critic_score
+                existing.critic_count = g.critic_count
+                existing.critic_source = g.critic_source
+                existing.metacritic_url = g.metacritic_url
             if existing.steam_appid:
                 by_steam[existing.steam_appid] = existing
             if existing.igdb_id:
@@ -713,9 +795,20 @@ class IGDBClient:
     BASE_URL = "https://api.igdb.com/v4"
     TOKEN_URL = "https://id.twitch.tv/oauth2/token"
     GAME_FIELDS = (
-        "fields id,name,url,aggregated_rating,aggregated_rating_count,"
+        "fields id,name,url,game_type,first_release_date,"
+        "aggregated_rating,aggregated_rating_count,"
         "rating,rating_count,genres.name,themes.name,platforms,"
-        "external_games.external_game_source,external_games.uid;"
+        "external_games.external_game_source,external_games.uid,external_games.name,"
+        "version_parent.id,version_parent.name,version_parent.url,"
+        "version_parent.aggregated_rating,version_parent.aggregated_rating_count,"
+        "version_parent.rating,version_parent.rating_count,"
+        "version_parent.genres.name,version_parent.themes.name,"
+        "version_parent.external_games.external_game_source,version_parent.external_games.uid,version_parent.external_games.name,"
+        "parent_game.id,parent_game.name,parent_game.url,"
+        "parent_game.aggregated_rating,parent_game.aggregated_rating_count,"
+        "parent_game.rating,parent_game.rating_count,"
+        "parent_game.genres.name,parent_game.themes.name,"
+        "parent_game.external_games.external_game_source,parent_game.external_games.uid,parent_game.external_games.name;"
     )
 
     def __init__(self, client_id: str, client_secret: str):
@@ -803,29 +896,71 @@ class IGDBClient:
         if not cleaned:
             return None
 
-        # Try exact search first; if no good match and title has edition suffix, try stripped title
-        candidates = self._search_raw(cleaned)
-        best = _pick_best_igdb_candidate(title, candidates)
-        if best is not None:
+        target_year = extract_title_year(title)
+        stripped = strip_edition_and_year(title)
+        query_variants: list[str] = []
+        for variant in (cleaned, stripped):
+            if variant and variant.lower() not in {v.lower() for v in query_variants}:
+                query_variants.append(variant)
+        # Also try removing middle installment number before colon (e.g. "Hitman 3: Contracts" -> "Hitman: Contracts")
+        colon_num = re.sub(r"\s+\d+\s*:", ":", stripped)
+        if colon_num and colon_num.lower() not in {v.lower() for v in query_variants}:
+            query_variants.append(colon_num)
+
+        all_candidates: dict[int, dict[str, Any]] = {}
+
+        # 1. Exact case-insensitive name match first (avoids IGDB full-text stop-word issues like "For The King")
+        for qtext in query_variants:
+            for c in self._exact_name_query(qtext, IGDB_MAIN_GAME_TYPES):
+                if isinstance(c.get("id"), int):
+                    all_candidates[c["id"]] = c
+        best = _pick_best_igdb_candidate(title, list(all_candidates.values()), target_year=target_year)
+        if best is not None and (best.get("aggregated_rating") is not None or best.get("rating") is not None):
             return best
 
-        stripped = EDITION_SUFFIX_RE.sub("", cleaned).strip()
-        if stripped and stripped.lower() != cleaned.lower():
-            candidates2 = self._search_raw(stripped)
-            best = _pick_best_igdb_candidate(stripped, candidates2)
-        return best
+        # 2. Full-text search restricted to main games / remasters / remakes / ports (excludes skins/DLC packs)
+        for qtext in query_variants:
+            for c in self._search_raw(qtext, IGDB_MAIN_GAME_TYPES):
+                if isinstance(c.get("id"), int):
+                    all_candidates[c["id"]] = c
+            best = _pick_best_igdb_candidate(title, list(all_candidates.values()), target_year=target_year)
+            if best is not None:
+                return best
 
-    def _search_raw(self, query_text: str) -> list[dict[str, Any]]:
+        # 3. Fallback allowing expansions & bundles (e.g. standalone expansion / classic pack)
+        for qtext in query_variants:
+            for c in self._search_raw(qtext, IGDB_EXTENDED_GAME_TYPES):
+                if isinstance(c.get("id"), int):
+                    all_candidates[c["id"]] = c
+        return _pick_best_igdb_candidate(title, list(all_candidates.values()), target_year=target_year)
+
+    def _exact_name_query(self, query_text: str, game_types: tuple[int, ...]) -> list[dict[str, Any]]:
         escaped = query_text.replace("\\", "\\\\").replace('"', '\\"')
-        q = f'{self.GAME_FIELDS} search "{escaped}"; limit 10;'
+        gt_list = ",".join(str(x) for x in game_types)
+        q = f'{self.GAME_FIELDS} where name ~ "{escaped}" & game_type = ({gt_list}); limit 15;'
+        return self.query("games", q)
+
+    def _search_raw(self, query_text: str, game_types: tuple[int, ...] = IGDB_MAIN_GAME_TYPES) -> list[dict[str, Any]]:
+        escaped = query_text.replace("\\", "\\\\").replace('"', '\\"')
+        gt_list = ",".join(str(x) for x in game_types)
+        q = f'{self.GAME_FIELDS} search "{escaped}"; where game_type = ({gt_list}); limit 15;'
         return self.query("games", q)
 
 
-def _pick_best_igdb_candidate(title: str, candidates: list[dict[str, Any]]) -> dict[str, Any] | None:
+def _pick_best_igdb_candidate(
+    title: str,
+    candidates: list[dict[str, Any]],
+    target_year: int | None = None,
+) -> dict[str, Any] | None:
     if not candidates:
         return None
-    target_exact = normalize_title(title, strip_edition=False)
-    target_base = normalize_title(title, strip_edition=True)
+    target_exact = normalize_title(title, strip_edition=False, normalize_roman=True)
+    target_base = normalize_title(title, strip_edition=True, normalize_roman=True)
+    target_colon_base = normalize_title(
+        re.sub(r"\s+\d+\s*:", ":", strip_edition_and_year(title)),
+        strip_edition=True,
+        normalize_roman=True,
+    )
     target_tokens = set(target_base.split())
 
     best_score = -1.0
@@ -833,86 +968,174 @@ def _pick_best_igdb_candidate(title: str, candidates: list[dict[str, Any]]) -> d
 
     for c in candidates:
         cname = c.get("name") or ""
-        c_exact = normalize_title(cname, strip_edition=False)
-        c_base = normalize_title(cname, strip_edition=True)
+        gt = c.get("game_type")
+        # Never pick skins/packs/mods/episodes/updates
+        if gt in (1, 5, 6, 7, 12, 13, 14):
+            continue
+
+        c_exact = normalize_title(cname, strip_edition=False, normalize_roman=True)
+        c_base = normalize_title(cname, strip_edition=True, normalize_roman=True)
         c_tokens = set(c_base.split())
 
         score = 0.0
         if c_exact == target_exact:
             score += 100.0
-        elif c_base == target_base and target_base:
-            score += 85.0
+        elif target_base and (c_base == target_base or c_exact == target_base):
+            score += 90.0
+        elif target_colon_base and (c_base == target_colon_base or c_exact == target_colon_base):
+            score += 82.0
+        elif target_base and len(target_tokens) >= 2 and c_base.startswith(target_base + " "):
+            # Subtitle match, e.g. "El Hijo" -> "El Hijo: A Wild West Tale", "Fallout Tactics" -> "Fallout Tactics: Brotherhood of Steel"
+            score += 72.0
         elif target_tokens and c_tokens:
             overlap = len(target_tokens & c_tokens) / max(len(target_tokens | c_tokens), 1)
-            if overlap < 0.55:
+            if overlap < 0.58:
                 continue
             score += overlap * 65.0
         else:
             continue
 
+        # Strongly prefer main games (0) over remakes/remasters/bundles/ports
+        if gt == 0:
+            score += 12.0
+        elif gt in (4, 8, 9, 10):
+            score += 5.0
+        elif gt in (2, 3, 11):
+            score += 1.0
+
+        # Year tie-breaker when title includes release year like "DOOM (2016)" or "Beneath a Steel Sky (1994)"
+        if target_year is not None and isinstance(c.get("first_release_date"), (int, float)):
+            rel_year = dt.datetime.fromtimestamp(c["first_release_date"], tz=dt.timezone.utc).year
+            if rel_year == target_year:
+                score += 25.0
+            elif abs(rel_year - target_year) == 1:
+                score += 10.0
+            else:
+                score -= 10.0
+
         platforms = c.get("platforms") or []
         if 6 in platforms:  # PC (Microsoft Windows)
             score += 10.0
         if c.get("aggregated_rating") is not None:
-            score += 4.0
+            score += 6.0
         if c.get("rating") is not None:
-            score += 2.0
+            score += 3.0
         # Slight bonus if Steam external_game exists
-        for ext in c.get("external_games") or []:
-            if isinstance(ext, dict) and ext.get("external_game_source") == 1:
-                score += 3.0
-                break
+        if _extract_steam_appid(c) is not None:
+            score += 4.0
 
         if score > best_score:
             best_score = score
             best_cand = c
 
-    return best_cand if best_score >= 45.0 else None
+    return best_cand if best_score >= 50.0 else None
+
+
+def _extract_steam_appid(raw: dict[str, Any] | None) -> int | None:
+    if not isinstance(raw, dict):
+        return None
+    fallback_id: int | None = None
+    for ext in raw.get("external_games") or []:
+        if not isinstance(ext, dict) or ext.get("external_game_source") != 1:
+            continue
+        uid = str(ext.get("uid") or "")
+        if not uid.isdigit():
+            continue
+        aid = int(uid)
+        ext_name = str(ext.get("name") or "")
+        if not STEAM_SKIP_EXT_NAME_RE.search(ext_name):
+            return aid
+        if fallback_id is None:
+            fallback_id = aid
+    return fallback_id
 
 
 def extract_igdb_summary(raw: dict[str, Any] | None) -> dict[str, Any] | None:
     if not raw:
         return None
-    steam_appid: int | None = None
-    for ext in raw.get("external_games") or []:
-        if isinstance(ext, dict) and ext.get("external_game_source") == 1:
-            uid = str(ext.get("uid") or "")
-            if uid.isdigit():
-                steam_appid = int(uid)
+
+    # Candidate parent objects to inherit missing scores/metadata from (for editions/remasters/ports)
+    parents: list[dict[str, Any]] = []
+    vp = raw.get("version_parent")
+    if isinstance(vp, dict):
+        parents.append(vp)
+    pg = raw.get("parent_game")
+    if isinstance(pg, dict) and raw.get("game_type") in IGDB_INHERIT_PARENT_TYPES:
+        parents.append(pg)
+
+    steam_appid = _extract_steam_appid(raw)
+    if steam_appid is None:
+        for p in parents:
+            steam_appid = _extract_steam_appid(p)
+            if steam_appid is not None:
                 break
 
     genres = [g["name"] for g in (raw.get("genres") or []) if isinstance(g, dict) and g.get("name")]
     themes = [t["name"] for t in (raw.get("themes") or []) if isinstance(t, dict) and t.get("name")]
+    for p in parents:
+        if not genres:
+            genres = [g["name"] for g in (p.get("genres") or []) if isinstance(g, dict) and g.get("name")]
+        if not themes:
+            themes = [t["name"] for t in (p.get("themes") or []) if isinstance(t, dict) and t.get("name")]
 
     agg = raw.get("aggregated_rating")
+    agg_count = int(raw.get("aggregated_rating_count") or 0)
+    if not isinstance(agg, (int, float)):
+        for p in parents:
+            p_agg = p.get("aggregated_rating")
+            if isinstance(p_agg, (int, float)):
+                agg = p_agg
+                agg_count = int(p.get("aggregated_rating_count") or 0)
+                break
+
     usr = raw.get("rating")
+    usr_count = int(raw.get("rating_count") or 0)
+    if not isinstance(usr, (int, float)):
+        for p in parents:
+            p_usr = p.get("rating")
+            if isinstance(p_usr, (int, float)):
+                usr = p_usr
+                usr_count = int(p.get("rating_count") or 0)
+                break
 
     return {
+        "schema": IGDB_SCHEMA_VERSION,
         "igdb_id": raw.get("id"),
         "igdb_name": raw.get("name"),
         "igdb_url": raw.get("url"),
         "critic_score": round(agg) if isinstance(agg, (int, float)) else None,
-        "critic_count": int(raw.get("aggregated_rating_count") or 0),
+        "critic_count": agg_count,
         "igdb_user_score": round(usr) if isinstance(usr, (int, float)) else None,
-        "igdb_user_count": int(raw.get("rating_count") or 0),
+        "igdb_user_count": usr_count,
         "genres": genres,
         "themes": themes,
         "steam_appid": steam_appid,
     }
 
 
-def apply_igdb_summary(game: GameEntry, summary: dict[str, Any] | None) -> None:
-    if not summary:
+def apply_igdb_summary(game: GameEntry, summary: dict[str, Any] | None, fill_missing_only: bool = False) -> None:
+    if not summary or summary.get("miss"):
         return
-    game.igdb_id = summary.get("igdb_id")
-    game.igdb_name = summary.get("igdb_name")
-    game.igdb_url = summary.get("igdb_url")
-    game.critic_score = summary.get("critic_score")
-    game.critic_count = int(summary.get("critic_count") or 0)
-    game.igdb_user_score = summary.get("igdb_user_score")
-    game.igdb_user_count = int(summary.get("igdb_user_count") or 0)
-    game.genres = list(summary.get("genres") or [])
-    game.themes = list(summary.get("themes") or [])
+    if not fill_missing_only:
+        game.igdb_id = summary.get("igdb_id")
+        game.igdb_name = summary.get("igdb_name")
+        game.igdb_url = summary.get("igdb_url")
+    elif game.igdb_id is None:
+        game.igdb_id = summary.get("igdb_id")
+        game.igdb_name = summary.get("igdb_name")
+        game.igdb_url = summary.get("igdb_url")
+
+    if summary.get("critic_score") is not None and (not fill_missing_only or game.critic_score is None):
+        game.critic_score = summary.get("critic_score")
+        game.critic_count = int(summary.get("critic_count") or 0)
+        game.critic_source = "IGDB"
+    if summary.get("igdb_user_score") is not None and (not fill_missing_only or game.igdb_user_score is None):
+        game.igdb_user_score = summary.get("igdb_user_score")
+        game.igdb_user_count = int(summary.get("igdb_user_count") or 0)
+    if summary.get("genres") and (not fill_missing_only or not game.genres):
+        game.genres = list(summary.get("genres") or [])
+    if summary.get("themes") and (not fill_missing_only or not game.themes):
+        game.themes = list(summary.get("themes") or [])
     if game.steam_appid is None and summary.get("steam_appid"):
         game.steam_appid = int(summary["steam_appid"])
 
@@ -993,19 +1216,51 @@ def fetch_protondb_tier(appid: int) -> str | None:
     return PROTONDB_TIER_MAP.get(raw_tier)
 
 
+def fetch_steam_metacritic(appid: int) -> dict[str, Any] | None:
+    url = f"https://store.steampowered.com/api/appdetails?appids={appid}&filters=metacritic"
+    data = http_request_json(url, timeout=15, max_retries=2)
+    if not isinstance(data, dict):
+        return None
+    entry = data.get(str(appid))
+    if not isinstance(entry, dict) or not entry.get("success"):
+        return None
+    mc = (entry.get("data") or {}).get("metacritic")
+    if isinstance(mc, dict) and isinstance(mc.get("score"), (int, float)):
+        return {
+            "score": round(mc["score"]),
+            "url": mc.get("url") or None,
+        }
+    return None
+
+
+def _needs_igdb_v2_upgrade(cached: Any, require_steam: bool = False) -> bool:
+    if cached is None:
+        return True
+    if not isinstance(cached, dict):
+        return True
+    if int(cached.get("schema") or 1) >= IGDB_SCHEMA_VERSION:
+        return False
+    # Re-fetch old v1 cache entries that were missing critic score, user score, or steam_appid
+    if cached.get("critic_score") is None or cached.get("igdb_user_score") is None:
+        return True
+    if require_steam and cached.get("steam_appid") is None:
+        return True
+    return False
+
+
 def enrich_igdb(
     games: list[GameEntry],
     igdb: IGDBClient,
     cache: MetadataCache,
     refresh: bool = False,
 ) -> None:
-    # 1. Batch lookup Steam-AppID games not yet cached
+    # 1. Batch lookup Steam-AppID games not yet cached (or needing v2 parent inheritance)
     steam_to_fetch: list[int] = []
     for g in games:
         if g.steam_appid is None:
             continue
         hit, cached = cache.get("igdb_steam", str(g.steam_appid), ignore_ttl=False)
-        if hit and not refresh:
+        if hit and not refresh and not _needs_igdb_v2_upgrade(cached, require_steam=False):
             apply_igdb_summary(g, cached)
         else:
             steam_to_fetch.append(g.steam_appid)
@@ -1016,11 +1271,12 @@ def enrich_igdb(
         found = igdb.batch_lookup_by_steam_appids(steam_to_fetch)
         for aid in steam_to_fetch:
             summary = extract_igdb_summary(found.get(aid))
-            cache.set("igdb_steam", str(aid), summary)
+            cache.set("igdb_steam", str(aid), summary if summary is not None else {"schema": IGDB_SCHEMA_VERSION, "miss": True})
         for g in games:
             if g.steam_appid in steam_to_fetch:
                 _, cached = cache.get("igdb_steam", str(g.steam_appid), ignore_ttl=True)
-                apply_igdb_summary(g, cached)
+                if isinstance(cached, dict) and not cached.get("miss"):
+                    apply_igdb_summary(g, cached)
 
     # 2. Title lookup for games without IGDB match yet (Heroic titles + any Steam appids missing in external_games)
     title_targets: list[GameEntry] = []
@@ -1031,8 +1287,9 @@ def enrich_igdb(
         if not key:
             continue
         hit, cached = cache.get("igdb_title", key, ignore_ttl=False)
-        if hit and not refresh:
-            apply_igdb_summary(g, cached)
+        if hit and not refresh and not _needs_igdb_v2_upgrade(cached, require_steam=True):
+            if isinstance(cached, dict) and not cached.get("miss"):
+                apply_igdb_summary(g, cached)
         else:
             title_targets.append(g)
 
@@ -1042,18 +1299,118 @@ def enrich_igdb(
             key = normalize_title(g.title, strip_edition=False)
             # Check again in case duplicate normalized title was fetched earlier in loop
             hit, cached = cache.get("igdb_title", key, ignore_ttl=False)
-            if hit and not refresh:
-                apply_igdb_summary(g, cached)
+            if hit and not refresh and not _needs_igdb_v2_upgrade(cached, require_steam=True):
+                if isinstance(cached, dict) and not cached.get("miss"):
+                    apply_igdb_summary(g, cached)
                 continue
             try:
                 raw = igdb.search_by_title(g.title)
                 summary = extract_igdb_summary(raw)
-                cache.set("igdb_title", key, summary)
+                cache.set("igdb_title", key, summary if summary is not None else {"schema": IGDB_SCHEMA_VERSION, "miss": True})
                 apply_igdb_summary(g, summary)
             except Exception as exc:
                 print(f"  [warn] IGDB lookup failed for '{g.title}': {exc}", file=sys.stderr)
             if idx % 20 == 0 or idx == len(title_targets):
                 print(f"  IGDB title progress: {idx}/{len(title_targets)}")
+
+    # 3. Base-title fallback for editions/remasters that still lack critic or user scores on IGDB
+    base_targets: list[tuple[GameEntry, str, str]] = []
+    for g in games:
+        if g.critic_score is not None and (g.igdb_user_score is not None or g.steam_appid is not None):
+            continue
+        cleaned = clean_search_title(g.title)
+        base_title = strip_edition_and_year(g.title)
+        if not base_title or base_title.lower() == cleaned.lower():
+            continue
+        base_key = normalize_title(base_title, strip_edition=False, normalize_roman=True)
+        if not base_key:
+            continue
+        hit, cached = cache.get("igdb_base_v2", base_key, ignore_ttl=False)
+        if hit and not refresh:
+            if isinstance(cached, dict) and not cached.get("miss"):
+                apply_igdb_summary(g, cached, fill_missing_only=True)
+        else:
+            base_targets.append((g, base_title, base_key))
+
+    if base_targets:
+        print(f"Checking IGDB base titles for {len(base_targets)} editions/remasters missing scores...")
+        for idx, (g, base_title, base_key) in enumerate(base_targets, 1):
+            hit, cached = cache.get("igdb_base_v2", base_key, ignore_ttl=False)
+            if hit and not refresh:
+                if isinstance(cached, dict) and not cached.get("miss"):
+                    apply_igdb_summary(g, cached, fill_missing_only=True)
+                continue
+            try:
+                raw = igdb.search_by_title(base_title)
+                summary = extract_igdb_summary(raw)
+                cache.set("igdb_base_v2", base_key, summary if summary is not None else {"schema": IGDB_SCHEMA_VERSION, "miss": True})
+                apply_igdb_summary(g, summary, fill_missing_only=True)
+            except Exception as exc:
+                print(f"  [warn] IGDB base lookup failed for '{base_title}': {exc}", file=sys.stderr)
+            if idx % 20 == 0 or idx == len(base_targets):
+                print(f"  IGDB base title progress: {idx}/{len(base_targets)}")
+
+
+def enrich_steam_metacritic(
+    games: list[GameEntry],
+    cache: MetadataCache,
+    refresh: bool = False,
+) -> None:
+    """
+    Fill missing critic scores using Steam Store's Metacritic field for Steam-linked games.
+    Prioritizes most popular games first and caches results in SQLite.
+    """
+    missing = [g for g in games if g.steam_appid is not None and g.critic_score is None]
+    if not missing:
+        return
+
+    # Sort by Steam user review count descending so popular games are checked first
+    missing.sort(key=lambda x: -(x.steam_user_count or 0))
+    seen_ids: set[int] = set()
+    to_fetch: list[int] = []
+
+    for g in missing:
+        aid = g.steam_appid
+        assert aid is not None
+        if aid in seen_ids:
+            continue
+        seen_ids.add(aid)
+        hit, _ = cache.get("steam_metacritic", str(aid))
+        if refresh or not hit:
+            to_fetch.append(aid)
+
+    if to_fetch:
+        print(f"Checking Steam Metacritic fallback for {len(to_fetch)} games without IGDB critic score...")
+        found_count = 0
+        for idx, aid in enumerate(to_fetch, 1):
+            try:
+                val = fetch_steam_metacritic(aid)
+                cache.set("steam_metacritic", str(aid), val)
+                if val is not None:
+                    found_count += 1
+            except Exception as exc:
+                msg = str(exc)
+                if "HTTP 429" in msg:
+                    print(
+                        f"  [warn] Steam appdetails rate limit reached after {idx - 1}/{len(to_fetch)} "
+                        f"checks (saved {found_count} Metacritic scores; re-run later to check remaining).",
+                        file=sys.stderr,
+                    )
+                    break
+                print(f"  [warn] Steam Metacritic failed for AppID {aid}: {exc}", file=sys.stderr)
+            if idx < len(to_fetch):
+                time.sleep(0.32)
+            if idx % 40 == 0 or idx == len(to_fetch):
+                print(f"  Steam Metacritic progress: {idx}/{len(to_fetch)} ({found_count} scores found)")
+
+    for g in games:
+        if g.steam_appid is None or g.critic_score is not None:
+            continue
+        hit, mc = cache.get("steam_metacritic", str(g.steam_appid), ignore_ttl=True)
+        if hit and isinstance(mc, dict) and isinstance(mc.get("score"), int):
+            g.critic_score = mc["score"]
+            g.critic_source = "Metacritic"
+            g.metacritic_url = mc.get("url")
 
 
 def enrich_steam_and_compat(
@@ -1136,6 +1493,80 @@ def enrich_steam_and_compat(
 
 
 # ---------------------------------------------------------------------------
+# Personal Played & Rating Status (optional JSON seed/backup)
+# ---------------------------------------------------------------------------
+
+def game_status_key(g: GameEntry) -> str:
+    if g.steam_appid is not None:
+        return f"steam:{g.steam_appid}"
+    if g.igdb_id is not None:
+        return f"igdb:{g.igdb_id}"
+    if g.heroic_ids:
+        first_store = sorted(g.heroic_ids.keys())[0]
+        return f"heroic:{first_store.lower()}:{g.heroic_ids[first_store]}"
+    norm = normalize_title(g.title, strip_edition=False)
+    return f"title:{norm or g.title.strip().lower()}"
+
+
+def load_user_status(status_path: pathlib.Path) -> dict[str, dict[str, Any]]:
+    if not status_path.exists():
+        return {}
+    try:
+        raw = json.loads(status_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        print(f"[warn] Could not parse status file {status_path}: {exc}", file=sys.stderr)
+        return {}
+
+    entries = raw.get("games") if isinstance(raw, dict) and isinstance(raw.get("games"), dict) else raw
+    if not isinstance(entries, dict):
+        return {}
+
+    cleaned: dict[str, dict[str, Any]] = {}
+    for key, val in entries.items():
+        if not isinstance(val, dict):
+            continue
+        rating = val.get("rating")
+        if rating not in VALID_RATINGS:
+            rating = None
+        played = bool(val.get("played")) or (rating is not None)
+        if not played:
+            continue
+        cleaned[str(key)] = {
+            "played": True,
+            "rating": rating,
+            "title": str(val.get("title") or ""),
+            "updatedAt": int(val.get("updatedAt") or 0),
+        }
+    return cleaned
+
+
+def apply_user_status(games: list[GameEntry], status_map: dict[str, dict[str, Any]]) -> int:
+    if not status_map:
+        return 0
+    by_norm_title: dict[str, dict[str, Any]] = {}
+    for item in status_map.values():
+        t = normalize_title(item.get("title") or "", strip_edition=False)
+        if t and t not in by_norm_title:
+            by_norm_title[t] = item
+
+    applied = 0
+    for g in games:
+        key = game_status_key(g)
+        item = status_map.get(key)
+        if item is None:
+            norm = normalize_title(g.title, strip_edition=False)
+            if norm:
+                item = by_norm_title.get(norm)
+        if item:
+            g.played = bool(item.get("played"))
+            rating = item.get("rating")
+            g.user_rating = rating if (g.played and rating in VALID_RATINGS) else None
+            g.status_updated_at = int(item.get("updatedAt") or 0)
+            applied += 1
+    return applied
+
+
+# ---------------------------------------------------------------------------
 # Export: CSV
 # ---------------------------------------------------------------------------
 
@@ -1146,12 +1577,15 @@ def write_csv(games: list[GameEntry], out_path: pathlib.Path) -> None:
         "Genres",
         "Themes",
         "Critic Score",
+        "Critic Source",
         "Critic Reviews",
         "User Score",
         "User Score Source",
         "User Reviews",
         "Steam Deck",
         "ProtonDB",
+        "Played",
+        "My Rating",
         "Steam AppID",
         "IGDB URL",
         "Steam URL",
@@ -1166,12 +1600,15 @@ def write_csv(games: list[GameEntry], out_path: pathlib.Path) -> None:
                 "Genres": ", ".join(g.genres),
                 "Themes": ", ".join(g.themes),
                 "Critic Score": g.critic_score if g.critic_score is not None else "",
-                "Critic Reviews": g.critic_count if g.critic_score is not None else "",
+                "Critic Source": (g.critic_source or "IGDB") if g.critic_score is not None else "",
+                "Critic Reviews": g.critic_count if (g.critic_score is not None and g.critic_count) else "",
                 "User Score": g.user_score if g.user_score is not None else "",
                 "User Score Source": g.user_score_source or "",
                 "User Reviews": g.user_review_count if g.user_score is not None else "",
                 "Steam Deck": g.deck_status or "",
                 "ProtonDB": g.protondb_tier or "",
+                "Played": "Yes" if g.played else "No",
+                "My Rating": RATING_LABELS.get(g.user_rating or "", "") if g.played else "",
                 "Steam AppID": g.steam_appid or "",
                 "IGDB URL": g.igdb_url or "",
                 "Steam URL": g.steam_url or "",
@@ -1202,12 +1639,15 @@ def write_html(games: list[GameEntry], out_path: pathlib.Path) -> None:
         cover_fallback = steam_wide if steam_tall else (g.cover_wide if g.cover_wide != cover_tall else None)
 
         records.append({
+            "id": game_status_key(g),
             "title": g.title,
             "stores": sorted(g.stores),
             "genres": g.genres,
             "themes": g.themes,
             "critic": g.critic_score,
             "criticCount": g.critic_count,
+            "criticSource": (g.critic_source or "IGDB") if g.critic_score is not None else None,
+            "metacriticUrl": g.metacritic_url,
             "user": g.user_score,
             "userSource": g.user_score_source,
             "userCount": g.user_review_count,
@@ -1219,6 +1659,9 @@ def write_html(games: list[GameEntry], out_path: pathlib.Path) -> None:
             "coverTall": cover_tall,
             "coverWide": cover_wide,
             "coverFallback": cover_fallback,
+            "played": bool(g.played),
+            "myRating": g.user_rating if (g.played and g.user_rating in VALID_RATINGS) else None,
+            "statusUpdatedAt": g.status_updated_at,
         })
 
     # Escape </script> safely inside embedded JSON
@@ -1569,7 +2012,7 @@ def write_html(games: list[GameEntry], out_path: pathlib.Path) -> None:
   /* Steam-style Grid View */
   .grid-wrap {{
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(205px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(215px, 1fr));
     gap: 16px;
   }}
   .game-card {{
@@ -1687,11 +2130,16 @@ def write_html(games: list[GameEntry], out_path: pathlib.Path) -> None:
   .card-title a:hover {{
     color: var(--accent);
   }}
+  .card-footer {{
+    margin-top: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding-top: 4px;
+  }}
   .card-links {{
     display: flex;
     gap: 5px;
-    margin-top: auto;
-    padding-top: 4px;
     font-size: 0.72rem;
   }}
   .card-links a {{
@@ -1704,6 +2152,146 @@ def write_html(games: list[GameEntry], out_path: pathlib.Path) -> None:
   .card-links a:hover {{
     color: var(--accent);
     border-color: var(--accent);
+  }}
+  /* Played & Personal Rating controls */
+  .game-card.is-played {{
+    border-color: #36506e;
+  }}
+  .game-card.is-played.rating-liked {{
+    border-color: rgba(52, 211, 153, 0.45);
+  }}
+  .game-card.is-played.rating-mixed {{
+    border-color: rgba(251, 191, 36, 0.45);
+  }}
+  .game-card.is-played.rating-not_liked {{
+    border-color: rgba(248, 113, 113, 0.45);
+  }}
+  .status-badge {{
+    font-weight: 600;
+  }}
+  .status-played {{
+    background: rgba(29, 67, 99, 0.88);
+    border-color: rgba(102, 192, 244, 0.65);
+    color: #dbeeff;
+  }}
+  .status-liked {{
+    background: rgba(16, 74, 54, 0.9);
+    border-color: rgba(52, 211, 153, 0.65);
+    color: #6ee7b7;
+  }}
+  .status-mixed {{
+    background: rgba(87, 63, 14, 0.9);
+    border-color: rgba(251, 191, 36, 0.65);
+    color: #fcd34d;
+  }}
+  .status-not_liked {{
+    background: rgba(88, 28, 33, 0.9);
+    border-color: rgba(248, 113, 113, 0.65);
+    color: #fca5a5;
+  }}
+  .card-status {{
+    border-top: 1px solid #222b3b;
+    padding-top: 8px;
+    margin-top: 2px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }}
+  .table-status {{
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    min-width: 170px;
+  }}
+  .played-btn {{
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    width: 100%;
+    background: var(--panel-2);
+    color: var(--muted);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 5px 8px;
+    font-size: 0.78rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+  }}
+  .played-btn:hover {{
+    border-color: var(--accent);
+    color: var(--text);
+  }}
+  .played-btn.active {{
+    background: #1b3650;
+    border-color: var(--accent);
+    color: #e0f2fe;
+  }}
+  .played-btn.picking {{
+    background: rgba(102, 192, 244, 0.12);
+    border-color: var(--accent);
+    border-style: dashed;
+    color: #bae6fd;
+  }}
+  .rating-group {{
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+  }}
+  .rate-btn {{
+    flex: 1 1 auto;
+    background: var(--panel-2);
+    color: var(--muted);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 4px 5px;
+    font-size: 0.71rem;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+    text-align: center;
+    transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+  }}
+  .rate-btn:hover {{
+    color: var(--text);
+    border-color: #4a5a78;
+  }}
+  .rate-btn.rate-liked.active {{
+    background: rgba(52, 211, 153, 0.18);
+    border-color: rgba(52, 211, 153, 0.65);
+    color: #6ee7b7;
+  }}
+  .rate-btn.rate-mixed.active {{
+    background: rgba(251, 191, 36, 0.18);
+    border-color: rgba(251, 191, 36, 0.65);
+    color: #fcd34d;
+  }}
+  .rate-btn.rate-not_liked.active {{
+    background: rgba(248, 113, 113, 0.18);
+    border-color: rgba(248, 113, 113, 0.65);
+    color: #fca5a5;
+  }}
+  .toast {{
+    position: fixed;
+    right: 20px;
+    bottom: 20px;
+    background: #1b2a3d;
+    color: #e7ecf5;
+    border: 1px solid var(--accent);
+    border-radius: 9px;
+    padding: 10px 14px;
+    font-size: 0.85rem;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.5);
+    z-index: 1000;
+    opacity: 0;
+    pointer-events: none;
+    transform: translateY(8px);
+    transition: opacity 0.18s ease, transform 0.18s ease;
+  }}
+  .toast.show {{
+    opacity: 1;
+    transform: translateY(0);
   }}
   .hidden {{ display: none !important; }}
 </style>
@@ -1720,6 +2308,9 @@ def write_html(games: list[GameEntry], out_path: pathlib.Path) -> None:
         <button id="viewGridBtn" class="active">Tiles</button>
         <button id="viewTableBtn">Table</button>
       </div>
+      <button class="btn" id="exportStatusBtn" title="Download your played &amp; ratings backup (played_status.json)">Save Status</button>
+      <button class="btn" id="importStatusBtn" title="Import played &amp; ratings from a JSON backup">Import Status</button>
+      <input type="file" id="importStatusInput" accept=".json,application/json" class="hidden" />
       <button class="btn primary" id="exportCsvBtn">Export Filtered CSV</button>
     </div>
   </header>
@@ -1733,9 +2324,18 @@ def write_html(games: list[GameEntry], out_path: pathlib.Path) -> None:
         <option value="critic">Sort: Critic Score</option>
         <option value="user">Sort: User Score</option>
         <option value="compat">Sort: Deck / ProtonDB</option>
+        <option value="status">Sort: My Status / Rating</option>
         <option value="title">Sort: Title (A-Z)</option>
       </select>
       <button class="btn" id="sortDirBtn" title="Toggle sort direction">↓ Desc</button>
+      <select id="playedFilter">
+        <option value="">All Played Status</option>
+        <option value="unplayed">Unplayed Only</option>
+        <option value="played">Played (All)</option>
+        <option value="liked">Played: Liked</option>
+        <option value="mixed">Played: Mixed</option>
+        <option value="not_liked">Played: Not Liked</option>
+      </select>
       <select id="genreSelect"><option value="">All Genres</option></select>
       <select id="themeSelect"><option value="">All Themes</option></select>
       <select id="compatSelect">
@@ -1771,15 +2371,145 @@ def write_html(games: list[GameEntry], out_path: pathlib.Path) -> None:
           <th class="sortable" data-sort="compat">Deck / ProtonDB</th>
           <th class="sortable" data-sort="critic">Critic Score</th>
           <th class="sortable" data-sort="user">User Score</th>
+          <th class="sortable" data-sort="status">My Status</th>
         </tr>
       </thead>
       <tbody id="tableBody"></tbody>
     </table>
   </div>
 </div>
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
 
 <script>
 const GAMES = {payload_json};
+const GAME_BY_ID = new Map(GAMES.map(g => [g.id, g]));
+
+const STATUS_STORAGE_KEY = "gla_played_status_v1";
+const VALID_RATINGS = new Set(["liked", "mixed", "not_liked"]);
+const RATING_META = {{
+  liked: {{ label: "Liked", icon: "👍" }},
+  mixed: {{ label: "Mixed", icon: "😐" }},
+  not_liked: {{ label: "Not Liked", icon: "👎" }},
+}};
+const STATUS_RANK = {{ liked: 4, mixed: 3, not_liked: 2, played: 1 }};
+
+function normTitle(t) {{
+  return String(t || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+}}
+
+function loadUserStatus() {{
+  const map = {{}};
+  let stored = null;
+  try {{
+    const raw = localStorage.getItem(STATUS_STORAGE_KEY);
+    if (raw) {{
+      const parsed = JSON.parse(raw);
+      stored = (parsed && typeof parsed === "object" && parsed.games && typeof parsed.games === "object")
+        ? parsed.games
+        : parsed;
+    }}
+  }} catch (_err) {{
+    stored = null;
+  }}
+
+  const storedByTitle = new Map();
+  if (stored && typeof stored === "object") {{
+    for (const [k, v] of Object.entries(stored)) {{
+      if (!v || typeof v !== "object") continue;
+      const rating = VALID_RATINGS.has(v.rating) ? v.rating : null;
+      const played = Boolean(v.played) || rating !== null;
+      const clean = {{
+        played,
+        rating: played ? rating : null,
+        title: String(v.title || ""),
+        updatedAt: Number(v.updatedAt) || 0,
+      }};
+      map[k] = clean;
+      if (played) {{
+        const nt = normTitle(clean.title);
+        if (nt && !storedByTitle.has(nt)) storedByTitle.set(nt, clean);
+      }}
+    }}
+  }}
+
+  // Reconcile embedded seed data (from played_status.json) & title fallback
+  for (const g of GAMES) {{
+    if (!map[g.id]) {{
+      const byTitle = storedByTitle.get(normTitle(g.title));
+      if (byTitle) {{
+        map[g.id] = {{ ...byTitle, title: g.title }};
+      }}
+    }}
+    if (g.played) {{
+      const seedTs = Number(g.statusUpdatedAt) || 0;
+      const existing = map[g.id];
+      if (!existing || (seedTs > 0 && seedTs > (existing.updatedAt || 0))) {{
+        map[g.id] = {{
+          played: true,
+          rating: VALID_RATINGS.has(g.myRating) ? g.myRating : null,
+          title: g.title,
+          updatedAt: seedTs || Date.now(),
+        }};
+      }}
+    }}
+  }}
+  return map;
+}}
+
+let userStatus = loadUserStatus();
+
+function saveUserStatus() {{
+  const toStore = {{}};
+  for (const [k, v] of Object.entries(userStatus)) {{
+    if (!v) continue;
+    const g = GAME_BY_ID.get(k);
+    if (v.played) {{
+      toStore[k] = {{
+        played: true,
+        rating: VALID_RATINGS.has(v.rating) ? v.rating : null,
+        title: v.title || (g ? g.title : ""),
+        updatedAt: v.updatedAt || Date.now(),
+      }};
+    }} else if (g && g.played) {{
+      // Keep explicit unmark override when game is seeded as played from played_status.json
+      toStore[k] = {{
+        played: false,
+        rating: null,
+        title: g.title,
+        updatedAt: v.updatedAt || Date.now(),
+      }};
+    }}
+  }}
+  userStatus = toStore;
+  try {{
+    localStorage.setItem(STATUS_STORAGE_KEY, JSON.stringify({{ version: 1, games: toStore }}));
+  }} catch (_err) {{
+    // Ignore storage quota or private-mode errors
+  }}
+}}
+
+function getStatus(g) {{
+  const s = userStatus[g.id];
+  if (!s || !s.played) return {{ played: false, rating: null }};
+  return {{ played: true, rating: VALID_RATINGS.has(s.rating) ? s.rating : null }};
+}}
+
+function statusRank(g) {{
+  const st = getStatus(g);
+  if (!st.played) return null;
+  if (st.rating && STATUS_RANK[st.rating]) return STATUS_RANK[st.rating];
+  return STATUS_RANK.played;
+}}
+
+let toastTimer = null;
+function showToast(msg) {{
+  const el = document.getElementById("toast");
+  if (!el) return;
+  el.textContent = msg;
+  el.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove("show"), 2600);
+}}
 
 const state = {{
   view: "grid",
@@ -1789,6 +2519,7 @@ const state = {{
   theme: "",
   compat: "",
   criticFilter: "",
+  playedFilter: "",
   sortBy: "critic",
   sortDir: "desc",
 }};
@@ -1878,26 +2609,39 @@ function populateFilters() {{
   }});
 }}
 
+let pendingPlayId = null;
+
+function matchesFilters(g, q) {{
+  if (state.store !== "ALL" && !g.stores.includes(state.store)) return false;
+  if (state.genre && !g.genres.includes(state.genre)) return false;
+  if (state.theme && !g.themes.includes(state.theme)) return false;
+  if (state.criticFilter === "has" && g.critic === null) return false;
+  if (state.criticFilter === "missing" && g.critic !== null) return false;
+
+  if (state.playedFilter) {{
+    const st = getStatus(g);
+    if (state.playedFilter === "unplayed" && st.played) return false;
+    if (state.playedFilter === "played" && !st.played) return false;
+    if (state.playedFilter === "liked" && (!st.played || st.rating !== "liked")) return false;
+    if (state.playedFilter === "mixed" && (!st.played || st.rating !== "mixed")) return false;
+    if (state.playedFilter === "not_liked" && (!st.played || st.rating !== "not_liked")) return false;
+  }}
+
+  if (state.compat === "deck_verified" && g.deck !== "Verified") return false;
+  if (state.compat === "deck_playable_plus" && !["Verified", "Playable"].includes(g.deck)) return false;
+  if (state.compat === "pdb_plat_plus" && !["Native", "Platinum"].includes(g.proton)) return false;
+  if (state.compat === "pdb_gold_plus" && !["Native", "Platinum", "Gold"].includes(g.proton)) return false;
+
+  if (q) {{
+    const hay = (g.title + " " + g.genres.join(" ") + " " + g.themes.join(" ")).toLowerCase();
+    if (!hay.includes(q)) return false;
+  }}
+  return true;
+}}
+
 function getFiltered() {{
   const q = state.search.trim().toLowerCase();
-  return GAMES.filter(g => {{
-    if (state.store !== "ALL" && !g.stores.includes(state.store)) return false;
-    if (state.genre && !g.genres.includes(state.genre)) return false;
-    if (state.theme && !g.themes.includes(state.theme)) return false;
-    if (state.criticFilter === "has" && g.critic === null) return false;
-    if (state.criticFilter === "missing" && g.critic !== null) return false;
-
-    if (state.compat === "deck_verified" && g.deck !== "Verified") return false;
-    if (state.compat === "deck_playable_plus" && !["Verified", "Playable"].includes(g.deck)) return false;
-    if (state.compat === "pdb_plat_plus" && !["Native", "Platinum"].includes(g.proton)) return false;
-    if (state.compat === "pdb_gold_plus" && !["Native", "Platinum", "Gold"].includes(g.proton)) return false;
-
-    if (q) {{
-      const hay = (g.title + " " + g.genres.join(" ") + " " + g.themes.join(" ")).toLowerCase();
-      if (!hay.includes(q)) return false;
-    }}
-    return true;
-  }});
+  return GAMES.filter(g => matchesFilters(g, q));
 }}
 
 function sortGames(list) {{
@@ -1910,6 +2654,7 @@ function sortGames(list) {{
     if (state.sortBy === "critic") {{ av = a.critic; bv = b.critic; }}
     else if (state.sortBy === "user") {{ av = a.user; bv = b.user; }}
     else if (state.sortBy === "compat") {{ av = compatRank(a); bv = compatRank(b); }}
+    else if (state.sortBy === "status") {{ av = statusRank(a); bv = statusRank(b); }}
 
     // Always keep missing values at the bottom regardless of sort direction
     if (av === null && bv === null) return a.title.localeCompare(b.title);
@@ -1932,13 +2677,142 @@ function renderStats(filtered) {{
   const withUser = filtered.filter(g => g.user !== null).length;
   const deckGood = filtered.filter(g => ["Verified", "Playable"].includes(g.deck)).length;
   const pdbGood = filtered.filter(g => ["Native", "Platinum", "Gold"].includes(g.proton)).length;
+  let playedCount = 0, likedCount = 0, mixedCount = 0, notLikedCount = 0;
+  for (const g of filtered) {{
+    const st = getStatus(g);
+    if (st.played) {{
+      playedCount++;
+      if (st.rating === "liked") likedCount++;
+      else if (st.rating === "mixed") mixedCount++;
+      else if (st.rating === "not_liked") notLikedCount++;
+    }}
+  }}
+  const playedSub = playedCount > 0
+    ? `Played (👍 ${{likedCount}} · 😐 ${{mixedCount}} · 👎 ${{notLikedCount}})`
+    : "Played";
   document.getElementById("statsBar").innerHTML = `
     <div class="stat"><div class="num">${{filtered.length}} <span style="font-size:0.8rem;color:var(--muted);font-weight:400">/ ${{GAMES.length}}</span></div><div class="lbl">Games Shown</div></div>
+    <div class="stat"><div class="num">${{playedCount}}</div><div class="lbl">${{playedSub}}</div></div>
     <div class="stat"><div class="num">${{withCritic}}</div><div class="lbl">With Critic Score</div></div>
     <div class="stat"><div class="num">${{withUser}}</div><div class="lbl">With User Score</div></div>
     <div class="stat"><div class="num">${{deckGood}}</div><div class="lbl">Deck Verified / Playable</div></div>
     <div class="stat"><div class="num">${{pdbGood}}</div><div class="lbl">ProtonDB Gold+</div></div>
   `;
+}}
+
+function renderStatusBadgeHtml(st) {{
+  if (!st.played) return "";
+  if (st.rating && RATING_META[st.rating]) {{
+    const m = RATING_META[st.rating];
+    return `<span class="badge status-badge status-${{st.rating}}">${{m.icon}} ${{m.label}}</span>`;
+  }}
+  return `<span class="badge status-badge status-played">✓ Played</span>`;
+}}
+
+function renderStatusControlsHtml(g, st) {{
+  const idAttr = esc(g.id);
+  const isPicking = !st.played && pendingPlayId === g.id;
+  if (!st.played && !isPicking) {{
+    return `<button type="button" class="played-btn" data-action="start-play" data-game-id="${{idAttr}}" aria-expanded="false">○ Mark Played</button>`;
+  }}
+  const topBtn = isPicking
+    ? `<button type="button" class="played-btn picking" data-action="cancel-play" data-game-id="${{idAttr}}" title="Cancel">Pick opinion… ✕</button>`
+    : `<button type="button" class="played-btn active" data-action="unmark-played" data-game-id="${{idAttr}}" aria-pressed="true" title="Click to mark as unplayed">✓ Played</button>`;
+  const ratingBtns = ["liked", "mixed", "not_liked"].map(r => {{
+    const m = RATING_META[r];
+    const active = st.played && st.rating === r;
+    return `<button type="button" class="rate-btn rate-${{r}}${{active ? " active" : ""}}" data-action="rate" data-rating="${{r}}" data-game-id="${{idAttr}}" aria-pressed="${{active ? "true" : "false"}}" title="Mark played &amp; rate as ${{m.label}}">${{m.icon}} ${{m.label}}</button>`;
+  }}).join("");
+  return `${{topBtn}}<div class="rating-group">${{ratingBtns}}</div>`;
+}}
+
+function findGameDomNode(gameId) {{
+  const escId = CSS.escape ? CSS.escape(gameId) : gameId.replace(/["\\\\]/g, "\\\\$&");
+  return state.view === "grid"
+    ? document.querySelector(`#gridView .game-card[data-game-id="${{escId}}"]`)
+    : document.querySelector(`#tableBody tr[data-game-id="${{escId}}"]`);
+}}
+
+function updateGameStatusInPlace(g, refreshStats = true) {{
+  const st = getStatus(g);
+  const node = findGameDomNode(g.id);
+  if (node) {{
+    if (state.view === "grid") {{
+      node.classList.toggle("is-played", st.played);
+      node.classList.remove("rating-liked", "rating-mixed", "rating-not_liked");
+      if (st.played && st.rating) node.classList.add("rating-" + st.rating);
+      const badgeSlot = node.querySelector("[data-status-badge-slot]");
+      if (badgeSlot) badgeSlot.innerHTML = renderStatusBadgeHtml(st);
+    }}
+    const ctrlSlot = node.querySelector("[data-status-controls]");
+    if (ctrlSlot) ctrlSlot.innerHTML = renderStatusControlsHtml(g, st);
+  }}
+  if (refreshStats) renderStats(getFiltered());
+}}
+
+function setPendingPlay(gameId) {{
+  const prevId = pendingPlayId;
+  pendingPlayId = gameId || null;
+  if (prevId && prevId !== pendingPlayId) {{
+    const prevGame = GAME_BY_ID.get(prevId);
+    if (prevGame) updateGameStatusInPlace(prevGame, false);
+  }}
+  if (pendingPlayId) {{
+    const g = GAME_BY_ID.get(pendingPlayId);
+    if (g) updateGameStatusInPlace(g, false);
+  }}
+}}
+
+function applyGameStatusChange(gameId, updater) {{
+  const g = GAME_BY_ID.get(gameId);
+  if (!g) return;
+  if (pendingPlayId === gameId) pendingPlayId = null;
+  const cur = getStatus(g);
+  const next = updater(cur);
+  if (next.played) {{
+    if (!VALID_RATINGS.has(next.rating)) return;
+    userStatus[g.id] = {{
+      played: true,
+      rating: next.rating,
+      title: g.title,
+      updatedAt: Date.now(),
+    }};
+  }} else if (g.played) {{
+    userStatus[g.id] = {{
+      played: false,
+      rating: null,
+      title: g.title,
+      updatedAt: Date.now(),
+    }};
+  }} else {{
+    delete userStatus[g.id];
+  }}
+  saveUserStatus();
+
+  if (state.sortBy === "status") {{
+    render();
+    return;
+  }}
+
+  const q = state.search.trim().toLowerCase();
+  if (matchesFilters(g, q)) {{
+    updateGameStatusInPlace(g, true);
+  }} else {{
+    const node = findGameDomNode(g.id);
+    if (node) node.remove();
+    const remaining = getFiltered();
+    if (!remaining.length) {{
+      render();
+    }} else {{
+      renderStats(remaining);
+    }}
+    if (next.played && RATING_META[next.rating]) {{
+      const m = RATING_META[next.rating];
+      showToast(`${{m.icon}} Marked "${{g.title}}" as ${{m.label}}`);
+    }} else {{
+      showToast(`Marked "${{g.title}}" as Unplayed`);
+    }}
+  }}
 }}
 
 function render() {{
@@ -1982,7 +2856,7 @@ function renderGrid(filtered) {{
     const storesHtml = g.stores.map(s => `<span class="badge store-${{esc(s)}}">${{esc(s)}}</span>`).join("");
 
     const criticOverlay = g.critic !== null
-      ? `<div class="mini-score"><span class="lbl">Critic</span><span class="score-pill ${{scoreClass(g.critic)}}">${{g.critic}}</span></div>`
+      ? `<div class="mini-score"><span class="lbl">${{esc(g.criticSource === "Metacritic" ? "Metacritic" : "Critic")}}</span><span class="score-pill ${{scoreClass(g.critic)}}">${{g.critic}}</span></div>`
       : `<div class="mini-score"><span class="lbl">Critic</span><span class="score-pill score-none" style="background:rgba(15,18,24,0.75);border:1px solid var(--border);">—</span></div>`;
 
     const userOverlay = g.user !== null
@@ -2001,23 +2875,35 @@ function renderGrid(filtered) {{
     const extLinks = [];
     if (g.steamUrl) extLinks.push(`<a href="${{esc(g.steamUrl)}}" target="_blank" rel="noopener">Steam</a>`);
     if (g.igdbUrl) extLinks.push(`<a href="${{esc(g.igdbUrl)}}" target="_blank" rel="noopener">IGDB</a>`);
+    if (g.metacriticUrl) extLinks.push(`<a href="${{esc(g.metacriticUrl)}}" target="_blank" rel="noopener">MC</a>`);
     if (g.steamAppId) extLinks.push(`<a href="https://www.protondb.com/app/${{g.steamAppId}}" target="_blank" rel="noopener">PDB</a>`);
 
+    const st = getStatus(g);
+    const statusBadgeHtml = renderStatusBadgeHtml(st);
+    const cardClasses = ["game-card"];
+    if (st.played) {{
+      cardClasses.push("is-played");
+      if (st.rating) cardClasses.push("rating-" + st.rating);
+    }}
+
     const coverTag = mainUrl
-      ? `<a class="cover-box" href="${{esc(mainUrl)}}" target="_blank" rel="noopener">${{coverImg}}<div class="cover-overlay-top"><div class="badge-list">${{storesHtml}}</div></div><div class="cover-overlay-bottom">${{criticOverlay}}${{userOverlay}}</div></a>`
-      : `<div class="cover-box">${{coverImg}}<div class="cover-overlay-top"><div class="badge-list">${{storesHtml}}</div></div><div class="cover-overlay-bottom">${{criticOverlay}}${{userOverlay}}</div></div>`;
+      ? `<a class="cover-box" href="${{esc(mainUrl)}}" target="_blank" rel="noopener">${{coverImg}}<div class="cover-overlay-top"><div class="badge-list">${{storesHtml}}</div><div data-status-badge-slot>${{statusBadgeHtml}}</div></div><div class="cover-overlay-bottom">${{criticOverlay}}${{userOverlay}}</div></a>`
+      : `<div class="cover-box">${{coverImg}}<div class="cover-overlay-top"><div class="badge-list">${{storesHtml}}</div><div data-status-badge-slot>${{statusBadgeHtml}}</div></div><div class="cover-overlay-bottom">${{criticOverlay}}${{userOverlay}}</div></div>`;
 
     const titleHtml = mainUrl
       ? `<a href="${{esc(mainUrl)}}" target="_blank" rel="noopener" title="${{esc(g.title)}}">${{esc(g.title)}}</a>`
       : esc(g.title);
 
-    return `<article class="game-card">
+    return `<article class="${{cardClasses.join(" ")}}" data-game-id="${{esc(g.id)}}">
       ${{coverTag}}
       <div class="card-body">
         <div class="card-title">${{titleHtml}}</div>
         ${{compatBadges.length ? `<div class="badge-list">${{compatBadges.join("")}}</div>` : ""}}
         ${{tags.length ? `<div class="badge-list">${{tags.join("")}}</div>` : ""}}
-        ${{extLinks.length ? `<div class="card-links">${{extLinks.join("")}}</div>` : ""}}
+        <div class="card-footer">
+          ${{extLinks.length ? `<div class="card-links">${{extLinks.join("")}}</div>` : ""}}
+          <div class="card-status" data-status-controls>${{renderStatusControlsHtml(g, st)}}</div>
+        </div>
       </div>
     </article>`;
   }});
@@ -2028,7 +2914,7 @@ function renderGrid(filtered) {{
 function renderTable(filtered) {{
   const tbody = document.getElementById("tableBody");
   if (!filtered.length) {{
-    tbody.innerHTML = '<tr><td colspan="7" class="empty">No games match the current filters.</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="8" class="empty">No games match the current filters.</td></tr>';
     return;
   }}
 
@@ -2045,6 +2931,7 @@ function renderTable(filtered) {{
     const extLinks = [];
     if (g.steamUrl) extLinks.push(`<a href="${{esc(g.steamUrl)}}" target="_blank" rel="noopener">Steam</a>`);
     if (g.igdbUrl) extLinks.push(`<a href="${{esc(g.igdbUrl)}}" target="_blank" rel="noopener">IGDB</a>`);
+    if (g.metacriticUrl) extLinks.push(`<a href="${{esc(g.metacriticUrl)}}" target="_blank" rel="noopener">MC</a>`);
     if (g.steamAppId) extLinks.push(`<a href="https://www.protondb.com/app/${{g.steamAppId}}" target="_blank" rel="noopener">PDB</a>`);
 
     const storesHtml = g.stores.map(s => `<span class="badge store-${{esc(s)}}">${{esc(s)}}</span>`).join("");
@@ -2060,15 +2947,20 @@ function renderTable(filtered) {{
     if (g.proton) compatBadges.push(`<span class="badge pdb-${{esc(g.proton)}}" title="ProtonDB Tier">PDB: ${{esc(g.proton)}}</span>`);
     const compatHtml = compatBadges.length ? `<div class="badge-list">${{compatBadges.join("")}}</div>` : '<span class="score-none">—</span>';
 
+    const criticSub = g.criticSource === "Metacritic"
+      ? "Metacritic"
+      : (g.criticCount ? g.criticCount + " critics" : "IGDB");
     const criticHtml = g.critic !== null
-      ? `<span class="score-pill ${{scoreClass(g.critic)}}">${{g.critic}}</span><span class="meta-sub">${{g.criticCount ? g.criticCount + " critics" : "IGDB"}}</span>`
+      ? `<span class="score-pill ${{scoreClass(g.critic)}}">${{g.critic}}</span><span class="meta-sub">${{esc(criticSub)}}</span>`
       : '<span class="score-none">—</span>';
 
     const userHtml = g.user !== null
       ? `<span class="score-pill ${{scoreClass(g.user)}}">${{g.user}}%</span><span class="meta-sub">${{esc(g.userSource || "")}}${{g.userCount ? " · " + fmtCount(g.userCount) : ""}}</span>`
       : '<span class="score-none">—</span>';
 
-    return `<tr>
+    const st = getStatus(g);
+
+    return `<tr data-game-id="${{esc(g.id)}}">
       <td><div class="title-cell">${{thumbHtml}}<div><div class="game-title">${{titleHtml}}</div><div class="links" style="margin-left:0;margin-top:3px;">${{extLinks.join("")}}</div></div></div></td>
       <td><div class="badge-list">${{storesHtml}}</div></td>
       <td><div class="badge-list">${{genresHtml}}</div></td>
@@ -2076,6 +2968,7 @@ function renderTable(filtered) {{
       <td>${{compatHtml}}</td>
       <td class="score-cell">${{criticHtml}}</td>
       <td class="score-cell">${{userHtml}}</td>
+      <td><div class="table-status" data-status-controls>${{renderStatusControlsHtml(g, st)}}</div></td>
     </tr>`;
   }});
 
@@ -2084,15 +2977,19 @@ function renderTable(filtered) {{
 
 function exportFilteredCsv() {{
   const rows = sortGames(getFiltered());
-  const header = ["Title","Stores","Genres","Themes","Critic Score","Critic Reviews","User Score","User Source","User Reviews","Steam Deck","ProtonDB","Steam URL","IGDB URL"];
+  const header = ["Title","Stores","Genres","Themes","Critic Score","Critic Source","Critic Reviews","User Score","User Source","User Reviews","Steam Deck","ProtonDB","Played","My Rating","Steam URL","IGDB URL"];
   const csvEsc = v => '"' + String(v ?? "").replace(/"/g, '""') + '"';
   const lines = [header.map(csvEsc).join(",")];
   for (const g of rows) {{
+    const st = getStatus(g);
+    const ratingLabel = (st.played && st.rating && RATING_META[st.rating]) ? RATING_META[st.rating].label : "";
     lines.push([
       g.title, g.stores.join("; "), g.genres.join("; "), g.themes.join("; "),
-      g.critic ?? "", g.critic !== null ? g.criticCount : "",
+      g.critic ?? "", g.critic !== null ? (g.criticSource ?? "IGDB") : "", g.critic !== null && g.criticCount ? g.criticCount : "",
       g.user ?? "", g.userSource ?? "", g.user !== null ? g.userCount : "",
-      g.deck ?? "", g.proton ?? "", g.steamUrl ?? "", g.igdbUrl ?? ""
+      g.deck ?? "", g.proton ?? "",
+      st.played ? "Yes" : "No", ratingLabel,
+      g.steamUrl ?? "", g.igdbUrl ?? ""
     ].map(csvEsc).join(","));
   }}
   const blob = new Blob([lines.join("\\n")], {{ type: "text/csv;charset=utf-8;" }});
@@ -2100,6 +2997,65 @@ function exportFilteredCsv() {{
   a.href = URL.createObjectURL(blob);
   a.download = "games_filtered.csv";
   a.click();
+}}
+
+function exportStatusJson() {{
+  saveUserStatus();
+  const exportedGames = {{}};
+  for (const [k, v] of Object.entries(userStatus)) {{
+    if (v && v.played) exportedGames[k] = v;
+  }}
+  const count = Object.keys(exportedGames).length;
+  const payload = JSON.stringify({{ version: 1, exportedAt: new Date().toISOString(), games: exportedGames }}, null, 2);
+  const blob = new Blob([payload], {{ type: "application/json;charset=utf-8;" }});
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "played_status.json";
+  a.click();
+  showToast(`Saved status for ${{count}} played game${{count === 1 ? "" : "s"}}`);
+}}
+
+function importStatusJson(file) {{
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => {{
+    try {{
+      const parsed = JSON.parse(String(reader.result || "{{}}"));
+      const entries = (parsed && typeof parsed === "object" && parsed.games && typeof parsed.games === "object")
+        ? parsed.games
+        : parsed;
+      if (!entries || typeof entries !== "object") throw new Error("Invalid format");
+
+      const byNormTitle = new Map(GAMES.map(g => [normTitle(g.title), g]));
+      let imported = 0;
+      for (const [key, val] of Object.entries(entries)) {{
+        if (!val || typeof val !== "object") continue;
+        const rating = VALID_RATINGS.has(val.rating) ? val.rating : null;
+        const played = Boolean(val.played) || rating !== null;
+        if (!played) continue;
+
+        let targetId = GAME_BY_ID.has(key) ? key : null;
+        if (!targetId && val.title) {{
+          const match = byNormTitle.get(normTitle(val.title));
+          if (match) targetId = match.id;
+        }}
+        const finalKey = targetId || key;
+        userStatus[finalKey] = {{
+          played: true,
+          rating,
+          title: (GAME_BY_ID.get(finalKey)?.title) || String(val.title || ""),
+          updatedAt: Number(val.updatedAt) || Date.now(),
+        }};
+        imported++;
+      }}
+      saveUserStatus();
+      render();
+      showToast(`Imported status for ${{imported}} game${{imported === 1 ? "" : "s"}}`);
+    }} catch (_err) {{
+      showToast("Could not import status JSON (invalid file)");
+    }}
+  }};
+  reader.readAsText(file);
 }}
 
 populateFilters();
@@ -2117,14 +3073,25 @@ document.getElementById("sortDirBtn").addEventListener("click", () => {{
   render();
 }});
 document.getElementById("searchInput").addEventListener("input", e => {{ state.search = e.target.value; render(); }});
+document.getElementById("playedFilter").addEventListener("change", e => {{ state.playedFilter = e.target.value; render(); }});
 document.getElementById("genreSelect").addEventListener("change", e => {{ state.genre = e.target.value; render(); }});
 document.getElementById("themeSelect").addEventListener("change", e => {{ state.theme = e.target.value; render(); }});
 document.getElementById("compatSelect").addEventListener("change", e => {{ state.compat = e.target.value; render(); }});
 document.getElementById("criticFilter").addEventListener("change", e => {{ state.criticFilter = e.target.value; render(); }});
 document.getElementById("exportCsvBtn").addEventListener("click", exportFilteredCsv);
+document.getElementById("exportStatusBtn").addEventListener("click", exportStatusJson);
+document.getElementById("importStatusBtn").addEventListener("click", () => {{
+  const inp = document.getElementById("importStatusInput");
+  inp.value = "";
+  inp.click();
+}});
+document.getElementById("importStatusInput").addEventListener("change", e => {{
+  importStatusJson(e.target.files && e.target.files[0]);
+}});
 document.getElementById("resetBtn").addEventListener("click", () => {{
-  state.search = ""; state.store = "ALL"; state.genre = ""; state.theme = ""; state.compat = ""; state.criticFilter = "";
+  state.search = ""; state.store = "ALL"; state.genre = ""; state.theme = ""; state.compat = ""; state.criticFilter = ""; state.playedFilter = "";
   document.getElementById("searchInput").value = "";
+  document.getElementById("playedFilter").value = "";
   document.getElementById("genreSelect").value = "";
   document.getElementById("themeSelect").value = "";
   document.getElementById("compatSelect").value = "";
@@ -2146,7 +3113,33 @@ document.querySelectorAll("thead th.sortable").forEach(th => {{
   }});
 }});
 
-function handleBadgeFilterClick(e) {{
+function handleInteractiveClick(e) {{
+  const startBtn = e.target.closest("[data-action='start-play']");
+  if (startBtn) {{
+    e.preventDefault();
+    setPendingPlay(startBtn.dataset.gameId);
+    return;
+  }}
+  const cancelBtn = e.target.closest("[data-action='cancel-play']");
+  if (cancelBtn) {{
+    e.preventDefault();
+    setPendingPlay(null);
+    return;
+  }}
+  const unmarkBtn = e.target.closest("[data-action='unmark-played']");
+  if (unmarkBtn) {{
+    e.preventDefault();
+    applyGameStatusChange(unmarkBtn.dataset.gameId, () => ({{ played: false, rating: null }}));
+    return;
+  }}
+  const rateBtn = e.target.closest("[data-action='rate']");
+  if (rateBtn) {{
+    e.preventDefault();
+    const gameId = rateBtn.dataset.gameId;
+    const rating = rateBtn.dataset.rating;
+    applyGameStatusChange(gameId, () => ({{ played: true, rating }}));
+    return;
+  }}
   const gBadge = e.target.closest("[data-filter-genre]");
   if (gBadge) {{
     state.genre = gBadge.dataset.filterGenre;
@@ -2161,8 +3154,11 @@ function handleBadgeFilterClick(e) {{
     render();
   }}
 }}
-document.getElementById("tableBody").addEventListener("click", handleBadgeFilterClick);
-document.getElementById("gridView").addEventListener("click", handleBadgeFilterClick);
+document.getElementById("tableBody").addEventListener("click", handleInteractiveClick);
+document.getElementById("gridView").addEventListener("click", handleInteractiveClick);
+document.addEventListener("keydown", e => {{
+  if (e.key === "Escape" && pendingPlayId) setPendingPlay(null);
+}});
 </script>
 </body>
 </html>
@@ -2181,6 +3177,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--env", type=pathlib.Path, default=SCRIPT_DIR / ".env", help="Path to .env config file")
     p.add_argument("--output-dir", type=pathlib.Path, default=SCRIPT_DIR / "output", help="Directory for games.html and games.csv")
     p.add_argument("--cache", type=pathlib.Path, default=SCRIPT_DIR / "cache.db", help="Path to SQLite metadata cache")
+    p.add_argument("--status-file", type=pathlib.Path, default=SCRIPT_DIR / "played_status.json", help="Optional JSON file with played/rating status")
     p.add_argument("--steam-local", action="store_true", help="Read installed Steam games locally instead of Steam Web API")
     p.add_argument("--skip-steam", action="store_true", help="Skip Steam library")
     p.add_argument("--skip-heroic", action="store_true", help="Skip Heroic library")
@@ -2277,8 +3274,14 @@ def main() -> int:
             refresh=args.refresh,
             include_compat=not args.no_compat,
         )
+        enrich_steam_metacritic(games, cache, refresh=args.refresh)
     finally:
         cache.close()
+
+    status_map = load_user_status(args.status_file)
+    if status_map:
+        matched = apply_user_status(games, status_map)
+        print(f"\nApplied played/rating status for {matched} games from {args.status_file}")
 
     print("\n3. Writing outputs...")
     args.output_dir.mkdir(parents=True, exist_ok=True)
